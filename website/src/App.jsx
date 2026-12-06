@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 
 const repository = "https://github.com/gofenix/Hasp";
-const version = "0.1.1-preview.1";
+const version = "0.2.0-preview.1";
 const release = `${repository}/releases/tag/v${version}`;
 const download = `${repository}/releases/download/v${version}/Hasp-${version}-universal.zip`;
 const asset = (name) => `/assets/${name}`;
