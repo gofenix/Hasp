@@ -77,7 +77,7 @@ export function App() {
       <section className="questions section" id="questions" aria-labelledby="questions-title">
         <div className="section-intro"><p className="eyebrow">常见问题</p><h2 id="questions-title">你可能想知道。</h2></div>
         <div className="faq-list">
-          <details><summary>支持我的 Mac 吗？</summary><p>需要 macOS 26.0 或更高版本，支持 Apple Silicon 和 Intel Mac。macOS 27 的菜单栏折叠功能尚待实机验证。</p></details>
+          <details><summary>支持我的 Mac 吗？</summary><p>需要 macOS 26.0 或更高版本，支持 Apple Silicon 和 Intel Mac。macOS 27 的菜单栏折叠已在本机多屏实测通过，macOS 26 的折叠功能尚待实机验证。</p></details>
           <details><summary>为什么需要这些权限？</summary><p>蓝牙权限用于连接已配对的设备，外观切换需要控制“系统事件”，菜单栏折叠需要辅助功能权限。日出日落模式可选用定位。macOS 27 的折叠还需要读取菜单栏配置。各项用途都会在权限页说明，由你按需开启。</p></details>
           <details><summary>需要麦克风或屏幕录制权限吗？</summary><p>不需要。Hasp 切换声音输出时不使用麦克风，也不录制屏幕。查看权限状态不会自动请求授权。</p></details>
           <details><summary>在哪里下载和反馈问题？</summary><p>安装包和版本说明均可在 <a href={release}>GitHub Release</a> 查看。遇到问题可以到 <a href={`${repository}/issues`}>Issues</a> 反馈。附上诊断信息前，请先去除设备名等私人信息。</p></details>
