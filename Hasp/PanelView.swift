@@ -5,38 +5,51 @@ struct PanelView: View {
     @Environment(AppModel.self) private var model
     var maximumHeight: CGFloat?
     private let initiallyExpanded: Bool
+    private let onHeightChange: (CGFloat) -> Void
     @State private var contentHeight: CGFloat = 500
     @State private var headerHeight: CGFloat = 28
-    init(maximumHeight: CGFloat? = nil, initiallyExpanded: Bool = false) {
+    init(maximumHeight: CGFloat? = nil, initiallyExpanded: Bool = false, onHeightChange: @escaping (CGFloat) -> Void = { _ in }) {
         self.maximumHeight = maximumHeight; self.initiallyExpanded = initiallyExpanded
+        self.onHeightChange = onHeightChange
     }
     private var scrollLimit: CGFloat {
-        let chrome = PanelLayout.footerChrome + headerHeight + PanelLayout.gap
+        let chrome = PanelLayout.footerChrome + headerHeight
         return max(0, (maximumHeight ?? model.settingsState.panelMaxHeight) - chrome) }
     var body: some View { VStack(spacing: PanelLayout.gap) {
             PanelHeader(state: model.screenLockState, keepAwake: model.keepAwakeState, lock: model.lockScreen,
                         onToggleKeepAwake: model.toggleKeepAwake, onSelectKeepAwakeDuration: model.startKeepAwake)
-            .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { headerHeight = $0 }
+                .padding(.horizontal, 4)
+                .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { headerHeight = $0 }
             ScrollView {
-                panelContent.onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { contentHeight = $0 }
-                    .padding(.horizontal, 6).padding(.bottom, 6)
+                panelContent.padding(.bottom, 6)
+                    .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { contentHeight = $0 }
+                    .padding(.horizontal, 6)
             }.frame(width: PanelLayout.contentWidth + 12)
             .frame(height: min(ceil(contentHeight), scrollLimit)).padding(.horizontal, -6)
             // Overlay scrollers sit on the segmented control, checkmark and switches.
             .scrollIndicators(.never).scrollDisabled(contentHeight <= scrollLimit).layoutPriority(1)
-            Divider(); footer.layoutPriority(2)
+            footer.layoutPriority(2)
         }.frame(width: PanelLayout.contentWidth)
-        .padding(.horizontal, PanelLayout.inset).padding(.vertical, PanelLayout.verticalInset) }
-    private var panelContent: some View { VStack(spacing: 16) {
-            AppearanceSection()
-            SoundSection(model: model, initiallyExpanded: initiallyExpanded)
-            InputDeviceSection(initiallyExpanded: initiallyExpanded)
-            FoldedMenuSection(initiallyExpanded: initiallyExpanded) } }
+        .padding(.horizontal, PanelLayout.inset).padding(.vertical, PanelLayout.verticalInset)
+        .onGeometryChange(for: CGFloat.self, of: { $0.size.height }, action: onHeightChange) }
+    private var panelContent: some View {
+        VStack(spacing: PanelLayout.gap) {
+            PanelModule { AppearanceSection() }
+            PanelModule { SoundSection(model: model, initiallyExpanded: initiallyExpanded) }
+            PanelModule { InputDeviceSection(initiallyExpanded: initiallyExpanded) }
+            PanelModule { FoldedMenuSection(initiallyExpanded: initiallyExpanded) }
+        }
+    }
     private var footer: some View { Button { model.openSettings() } label: {
             PanelRow(height: PanelLayout.footerHeight) {
-                PanelIcon(symbol: "gearshape"); Text("设置")
-                Spacer(minLength: 0) }
-        }.buttonStyle(PanelActionStyle()).accessibilityLabel("设置") } }
+                PanelIcon(symbol: "gearshape"); Text("设置").foregroundStyle(Color(nsColor: .labelColor))
+                Spacer(minLength: 0)
+                Text("⌘,").font(.system(size: 11, design: .monospaced)).foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                    .accessibilityHidden(true)
+                Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(Color(nsColor: .secondaryLabelColor)).padding(.trailing, 10)
+            }.glassEffect(.clear.interactive(), in: .rect(cornerRadius: 12))
+        }.buttonStyle(.plain).accessibilityLabel("设置") } }
 private struct PanelSection<Content: View>: View {
     var title: String
     @ViewBuilder var content: () -> Content
@@ -57,14 +70,15 @@ private struct AppearanceSection: View {
                         Button("18:00 至次日 06:00") { model.selectSchedule(.fixed) }
                         Button("自定义日程…") { model.selectSchedule(.custom); model.openSettings() }
                     } label: {
-                        Text(model.scheduleMode == .solar ? "随日出日落" : model.scheduleMode == .fixed ? "18:00–06:00" : "自定义时段")
-                            .font(PanelLayout.secondaryFont)
-                    }.menuStyle(.borderlessButton).controlSize(.small).fixedSize()
+                        PanelMenuLabel(title: model.scheduleMode == .solar ? "随日出日落" :
+                                       model.scheduleMode == .fixed ? "18:00–06:00" : "自定义时段")
+                    }.panelGlassMenu()
                 }.font(PanelLayout.secondaryFont) }
             if let message = model.permissionMessage {
                 panelWrappedText(message)
                 HStack {
-                    Button("重试") { model.selectAppearance(model.appearanceChoice) }
+                    Button { model.selectAppearance(model.appearanceChoice) } label: { PanelActionPill(title: "重试") }
+                        .buttonStyle(.plain)
                     Button("自动化设置…") { openPrivacySettings("Automation") }
                 }.font(PanelLayout.secondaryFont) }
         }.frame(maxWidth: .infinity, alignment: .leading) } } }
@@ -100,11 +114,11 @@ private struct FoldedMenuSection: View {
         let searching = model.menuState.searchActive || !model.menuState.searchQuery.isEmpty
         let matches = searching ? model.filteredFoldedMenuBarIcons : [], pinnedEntries = model.pinnedMenuBarEntries
         return VStack(spacing: 0) { PanelRow(height: PanelLayout.deviceRowHeight) {
-                PanelIcon(symbol: "menubar.arrow.up.rectangle", symbolPointSize: 17, symbolWeight: .medium); Text("折叠状态栏")
+                PanelIcon(symbol: "menubar.arrow.up.rectangle", symbolPointSize: 17, active: model.menuBarFolded); Text("折叠状态栏")
                 Spacer(minLength: 4)
                 if model.menuState.recoveryPending {
                     Button("恢复显示") { model.setMenuBarFolded(false) }
-                        .controlSize(.small).disabled(model.menuState.layoutPending)
+                        .buttonStyle(.glass).controlSize(.small).disabled(model.menuState.layoutPending)
                 } else { MenuBarFoldSwitch(state: model.menuState) { model.setMenuBarFolded($0) } } }
             if model.menuState.layoutPending { panelNote(model.menuState.progressDescription) }
             if model.menuBarRevealed { panelNote("正在使用原菜单，关闭后恢复折叠").padding(.bottom, 6) }
@@ -130,7 +144,8 @@ private struct FoldedMenuSection: View {
                         } label: {
                             Image(systemName: "magnifyingglass").font(.system(size: 11, weight: .medium))
                                 .foregroundStyle(searching ? .primary : .secondary).frame(width: 22, height: 20)
-                        }.buttonStyle(PanelActionStyle()).help("搜索已收起的图标 · ⌘F").accessibilityLabel("搜索已收起的图标")
+                                .contentShape(Rectangle())
+                        }.buttonStyle(.plain).help("搜索已收起的图标 · ⌘F").accessibilityLabel("搜索已收起的图标")
                     }.padding(.top, 8)
                     if searching {
                         menuBarSearchField
@@ -161,15 +176,21 @@ private struct FoldedMenuSection: View {
                     Image(systemName: "xmark.circle.fill").font(.system(size: 11)).foregroundStyle(.secondary)
                 }.buttonStyle(.plain).accessibilityLabel("清除搜索") }
         }.padding(.horizontal, 8)
-        .padding(.vertical, 5).background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 7))
+        .padding(.vertical, 5).glassEffect(.regular, in: .capsule)
         .padding(.bottom, 4) }
     private func foldedIconStrip(_ icons: [MenuBarIcon]) -> some View {
-        let columns = Array(repeating: GridItem(.fixed(32), spacing: 4), count: 8)
-        return LazyVGrid(columns: columns, alignment: .leading, spacing: 4) {
-            ForEach(Array(icons.prefix(8))) { icon in
-                iconButton(icon, style: { $0.buttonStyle(.plain) }, allowsUnpinning: false) {
-                    PanelIcon(symbol: icon.symbol, image: icon.image) } }
-        }.padding(.bottom, 2) }
+        GlassEffectContainer(spacing: 4) {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 8), spacing: 4) {
+                ForEach(icons.prefix(8)) { icon in
+                    iconButton(icon, allowsUnpinning: false) {
+                        PanelIcon(symbol: icon.symbol, image: icon.image, active: true)
+                            .frame(width: 31, height: 31).contentShape(.rect(cornerRadius: 9))
+                            .glassEffect(.clear.interactive(!model.menuBarOpening), in: .rect(cornerRadius: 9))
+                    }
+                }
+            }
+        }.padding(.bottom, 2)
+    }
     private func foldedGroups(_ icons: [MenuBarIcon], pinned: [AppModel.PinnedMenuBarEntry]) -> some View {
         let apps = icons.filter { !$0.id.hasPrefix("system.") }, modules = icons.filter { $0.id.hasPrefix("system.") }
         return VStack(spacing: 0) {
@@ -185,22 +206,29 @@ private struct FoldedMenuSection: View {
             PanelIcon(symbol: entry.icon?.symbol ?? "pin.fill", image: entry.icon?.image, symbolPointSize: 13)
             Text(entry.name).lineLimit(1); Spacer(minLength: 4)
             Button("允许折叠") { model.unpinMenuBarKey(entry.key) }.buttonStyle(.plain).font(PanelLayout.secondaryFont)
-                .foregroundStyle(.blue)
+                .foregroundStyle(.primary)
         }.contextMenu {
             Button("允许折叠") { model.unpinMenuBarKey(entry.key) }
             if let icon = entry.icon { openApplicationAction(icon) } } }
     private func menuBarNameRow(_ icon: MenuBarIcon, highlighted: Bool = false) -> some View {
-        iconButton(icon, style: { $0.buttonStyle(PanelActionStyle()) }, allowsUnpinning: true) {
+        iconButton(icon, allowsUnpinning: true) {
             PanelRow(height: PanelLayout.deviceRowHeight) {
-                PanelIcon(symbol: icon.symbol, image: icon.image); Text(icon.name).lineLimit(1)
+                PanelIcon(symbol: icon.symbol, image: icon.image, active: highlighted); Text(icon.name).lineLimit(1)
                 Spacer(minLength: 0)
                 if let status = icon.status { panelSecondaryText(status).lineLimit(1) }
-            }.background(highlighted ? Color.primary.opacity(0.08) : Color.clear, in: .rect(cornerRadius: 8))
+            }.background {
+                if highlighted { RoundedRectangle(cornerRadius: 10).fill(.primary.opacity(0.08)) }
+            }
+                .overlay(alignment: .leading) {
+                    if highlighted {
+                        Capsule().fill(.primary.opacity(0.55)).frame(width: 2, height: 14).allowsHitTesting(false)
+                    }
+                }
         }.accessibilityValue(icon.status ?? "") }
-    private func iconButton<Label: View, Styled: View>(
-        _ icon: MenuBarIcon, style: (Button<Label>) -> Styled, allowsUnpinning: Bool, label: () -> Label
+    private func iconButton<Label: View>(
+        _ icon: MenuBarIcon, allowsUnpinning: Bool, label: () -> Label
     ) -> some View {
-        style(Button(action: { model.openMenuBarItem(icon) }, label: label)).disabled(model.menuBarOpening)
+        Button(action: { model.openMenuBarItem(icon) }, label: label).buttonStyle(.plain).disabled(model.menuBarOpening)
             .accessibilityLabel(icon.name).accessibilityHint("打开原状态栏菜单")
             .help(icon.status.map { "\(icon.name)：\($0)" } ?? "打开\(icon.name)原菜单")
             .contextMenu { iconActions(icon, allowsUnpinning: allowsUnpinning) } }
@@ -216,7 +244,7 @@ struct DeviceRow: View {
     let item: DeviceItem
     let onToggle: @MainActor (Bool) -> Void
     var body: some View { PanelRow(height: PanelLayout.deviceRowHeight) {
-            PanelIcon(symbol: item.symbolName)
+            PanelIcon(symbol: item.symbolName, active: item.connected)
             VStack(alignment: .leading, spacing: 2) {
                 Text(item.name).lineLimit(1)
                 if item.pending || item.failed { panelSecondaryText(item.subtitle).lineLimit(1) }
@@ -264,14 +292,17 @@ struct SettingsView: View {
             Section("快捷键") { ForEach(HotKeyAction.allCases, content: hotKeyRow) }
             Section("通用") { Toggle("登录时打开", isOn: Binding(get: { model.launchAtLogin }, set: model.setLaunchAtLogin)) }
             Section { Button("退出 Hasp") { NSApp.terminate(nil) } }
-        }.formStyle(.grouped) }
+        }.formStyle(.grouped).scrollContentBackground(.hidden) }
     private func hotKeyRow(_ action: HotKeyAction) -> some View {
         let recording = hotKeyCapture.recordingAction == action, combo = model.settingsState.hotKeys[action]
         return VStack(alignment: .leading, spacing: 4) { HStack(spacing: 8) {
                 Text(action.title); Spacer()
                 if recording { Button("按组合键…（⎋取消）", action: stopCapture).controlSize(.small) } else {
-                    Text(combo?.displayString ?? "未设置").font(combo == nil ? .caption : .system(size: 12, design: .monospaced))
-                        .foregroundStyle(.secondary)
+                    if let combo {
+                        Text(combo.displayString).font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .foregroundStyle(Color(nsColor: .labelColor)).padding(.horizontal, 6).padding(.vertical, 3)
+                            .glassEffect(.clear, in: .rect(cornerRadius: 6))
+                    } else { Text("未设置").font(.caption).foregroundStyle(.secondary) }
                     Button(combo == nil ? "录制" : "更改") {
                         hotKeyCapture.start(action: action, onSuspend: { model.suspendHotKeys($0) },
                             onCapture: { targetAction, newCombo in model.setHotKey(newCombo, for: targetAction) })
@@ -297,15 +328,38 @@ struct SettingsView: View {
 struct SettingsLayout<Content: View>: View {
     @Binding var selection: SettingsTab
     @ViewBuilder let content: () -> Content
+    @Namespace private var tabGlass
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     var body: some View { VStack(spacing: 0) {
-            Picker("设置分类", selection: $selection) {
-                Text("通用").tag(SettingsTab.general); Text("权限").tag(SettingsTab.permissions)
-            }.pickerStyle(.segmented).labelsHidden().controlSize(.small)
-            .frame(width: 180).frame(maxWidth: .infinity).frame(height: 48)
+            GlassEffectContainer(spacing: 6) {
+                HStack(spacing: 2) {
+                    tab(.general, title: "通用")
+                    tab(.permissions, title: "权限")
+                }
+            }.padding(3).glassEffect(.clear, in: .capsule)
+                .accessibilityElement(children: .contain).accessibilityLabel("设置分类")
+                .frame(maxWidth: .infinity).frame(height: 48)
             Divider()
             content().frame(maxWidth: .infinity, maxHeight: .infinity)
-        }.background(Color(nsColor: .windowBackgroundColor))
-        .frame(minWidth: 520, idealWidth: 560, minHeight: 460, idealHeight: 540) } }
+        }.background(.ultraThinMaterial)
+        .frame(minWidth: 520, idealWidth: 560, minHeight: 460, idealHeight: 540) }
+
+    private func tab(_ tab: SettingsTab, title: String) -> some View {
+        let selected = selection == tab
+        return Button {
+            withAnimation(reduceMotion ? nil : .smooth(duration: 0.28)) { selection = tab }
+        } label: {
+            let label = Text(title).font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Color(nsColor: selected ? .labelColor : .secondaryLabelColor))
+                .frame(width: 86, height: 24).contentShape(Capsule())
+            if selected {
+                label.glassEffect(.regular.interactive(), in: .capsule)
+                    .glassEffectID("settingsTab", in: tabGlass)
+            } else { label }
+        }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
 @MainActor @Observable private final class HotKeyCapture {
     var recordingAction: HotKeyAction?
     var errorAction: HotKeyAction?
@@ -342,14 +396,16 @@ struct PermissionSettingsView: View {
         _helpExpanded = State(initialValue: initiallyExpanded) }
     var body: some View { VStack(spacing: 0) {
             ScrollView { VStack(alignment: .leading, spacing: 18) {
-                    VStack(spacing: 0) {
-                        ForEach(Array(HaspPermission.usedPermissions.enumerated()), id: \.element.id) { index, permission in
-                            if index > 0 { Divider().padding(.leading, 48) }
-                            permissionRow(permission) }
-                    }.background(Color(nsColor: .controlBackgroundColor), in: .rect(cornerRadius: 10)).overlay {
-                        RoundedRectangle(cornerRadius: 10)
-                            .strokeBorder(Color(nsColor: .separatorColor).opacity(0.5), lineWidth: 0.5)
-                            .allowsHitTesting(false) }
+                    PanelModule {
+                        GlassEffectContainer(spacing: 6) {
+                            VStack(spacing: 0) {
+                                ForEach(Array(HaspPermission.usedPermissions.enumerated()), id: \.element.id) { index, permission in
+                                    if index > 0 { Divider().padding(.leading, 40) }
+                                    permissionRow(permission)
+                                }
+                            }
+                        }
+                    }
                     DisclosureGroup(isExpanded: $helpExpanded) { authorizationHelp.padding(.top, 10) } label: {
                         Text("如何授权").font(.system(size: 12))
                     }.tint(.secondary).accessibilityIdentifier("permission-help")
@@ -359,17 +415,18 @@ struct PermissionSettingsView: View {
                 panelSecondaryText("查看状态不会弹出授权提示"); Spacer(minLength: 8)
                 ZStack { Color.clear; if center.refreshing { ProgressView().controlSize(.mini) } }
                     .frame(width: 14, height: 14).accessibilityHidden(!center.refreshing)
-                Button("重新检查") { Task { await center.refresh(manual: true) } }.controlSize(.small).disabled(center.refreshing)
+                permissionButton("重新检查") { Task { await center.refresh(manual: true) } }.disabled(center.refreshing)
                     .help("检查当前状态，不会申请权限").accessibilityIdentifier("permission-refresh")
             }.padding(.horizontal, 24).frame(height: 44)
-        }.background(Color(nsColor: .windowBackgroundColor)).task {
+        }.task {
             appeared = true; await center.refresh()
         }.onDisappear { appeared = false }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refreshIfVisible() }
     }
     private func permissionRow(_ permission: HaspPermission) -> some View { HStack(alignment: .center, spacing: 12) {
-            Image(systemName: permission.symbol).font(.system(size: 16)).foregroundStyle(.secondary)
-                .frame(width: 24, height: 24).accessibilityHidden(true)
+            Image(systemName: permission.symbol).font(.system(size: 15, weight: .medium)).foregroundStyle(.primary)
+                .frame(width: 28, height: 28)
+                .glassEffect(.clear, in: .rect(cornerRadius: 8)).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) { HStack(spacing: 6) {
                     Text(permission.settingsTitle).font(.system(size: 13, weight: .medium))
                     if permission == .location { Text("可选").font(.system(size: 10)).foregroundStyle(.secondary) } }
@@ -377,20 +434,22 @@ struct PermissionSettingsView: View {
                 if let feedback = center.feedback[permission] { panelWrappedText(feedback).padding(.top, 3) }
             }.frame(maxWidth: .infinity, alignment: .leading)
             permissionControl(permission).frame(width: 104, alignment: .trailing)
-        }.padding(.horizontal, 12).padding(.vertical, 10).frame(minHeight: 56).accessibilityElement(children: .contain) }
+        }.padding(.vertical, 10).frame(minHeight: 56).accessibilityElement(children: .contain) }
     private func permissionControl(_ permission: HaspPermission) -> some View {
         let status = center.status(permission), pending = center.pending.contains(permission)
         return VStack(alignment: .trailing, spacing: 5) { HStack(spacing: 5) {
-                if status.granted { Image(systemName: "checkmark.circle.fill").foregroundStyle(.green) }
+                if status.granted {
+                    Circle().fill(Color(red: 0.34, green: 0.53, blue: 0.40)).frame(width: 6, height: 6).accessibilityHidden(true)
+                }
                 Text(status.label).foregroundStyle(.secondary)
             }.font(.system(size: 11)).fixedSize()
             if let action = status.action(for: permission) {
-                Button(action) { Task { await center.performAction(permission) } }.controlSize(.small)
+                permissionButton(action) { Task { await center.performAction(permission) } }
                     .disabled(pending).accessibilityLabel("\(permission.title)：\(action)")
                 if pending {
                     Text("等待系统响应…").font(.system(size: 10)).foregroundStyle(.secondary)
                 } else if action == "申请授权", center.feedback[permission] != nil {
-                    Button("打开设置") { center.openSettings(permission) }.controlSize(.small)
+                    permissionButton("打开设置") { center.openSettings(permission) }
                         .accessibilityLabel("\(permission.title)：打开设置") } } } }
     private var authorizationHelp: some View { VStack(alignment: .leading, spacing: 12) {
             Text("点击对应权限的「申请授权」或「打开设置」。系统列表中没有 Hasp 时，可将下方图标拖入列表，或点「+」添加。")
@@ -399,14 +458,19 @@ struct PermissionSettingsView: View {
                     Image(nsImage: NSWorkspace.shared.icon(forFile: bundleURL.path)).resizable().frame(width: 28, height: 28)
                 }.onDrag { NSItemProvider(object: bundleURL as NSURL) }
                 .help("将 Hasp 拖入辅助功能或完全磁盘访问列表").accessibilityHint("可拖入系统设置的权限列表")
-                Spacer(minLength: 8); Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([bundleURL]) }
-                Button("复制路径") {
+                Spacer(minLength: 8)
+                permissionButton("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([bundleURL]) }
+                permissionButton("复制路径") {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(bundleURL.path, forType: .string) }
-            }.controlSize(.small)
+            }
             Text("定位仅用于日出日落，固定时段无需定位。菜单栏配置访问仅用于 macOS 27 的状态栏折叠，外观、声音和蓝牙无需此访问。")
             Text("菜单栏配置状态表示实际读取能力，不代表完整磁盘访问的全部授权状态。授权由 macOS 确认；若系统提示重新打开 Hasp，请按提示操作。")
         }.font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+    private func permissionButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) { Text(title).foregroundStyle(Color(nsColor: .labelColor)) }
+            .buttonStyle(.glass).controlSize(.small)
+    }
     private func refreshIfVisible() {
         guard appeared, NSApp.windows.contains(where: { $0.identifier?.rawValue == "hasp.settings" && $0.isVisible }) else { return }
         Task { await center.refreshAfterChange() } } }

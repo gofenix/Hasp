@@ -33,23 +33,87 @@ struct SoundSection: View {
 private struct VolumeControlRow: View {
     let volume: OutputVolumeState
     let onSetVolume: (Float) -> Void, onToggleMute: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var symbol: String {
         if volume.muted || volume.volume <= 0.005 { return "speaker.slash.fill" }
         let waves = volume.volume < 0.34 ? 1 : (volume.volume < 0.67 ? 2 : 3)
-        return "speaker.wave.\(waves).fill" }
+        return "speaker.wave.\(waves).fill"
+    }
     private var label: String { volume.muted ? "静音" : "\(Int((max(0, min(1, volume.volume)) * 100).rounded()))%" }
-    var body: some View { PanelRow(height: 28) {
-            Button(action: onToggleMute) {
-                Image(systemName: symbol).font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(volume.muted ? .secondary : .primary)
-                    .frame(width: PanelLayout.iconSize, height: PanelLayout.iconSize)
-            }.buttonStyle(PanelActionStyle()).disabled(!volume.canMute).help(volume.muted ? "取消静音" : "静音")
-            .accessibilityLabel(volume.muted ? "取消静音" : "静音")
-            Slider(value: Binding(get: { Double(volume.muted ? 0 : volume.volume) },
-                                  set: { onSetVolume(Float($0)) }), in: 0...1).controlSize(.small)
-            .disabled(!volume.canAdjustVolume).accessibilityLabel("输出音量").accessibilityValue(label)
-            panelBatteryText(label)
-        }.padding(.bottom, 2) } }
+    var body: some View {
+        HStack(spacing: 6) {
+            VolumeScrubber(level: volume.volume, muted: volume.muted, label: label,
+                           adjustable: volume.canAdjustVolume, onAdjust: onSetVolume)
+                .overlay(alignment: .leading) {
+                    Button(action: onToggleMute) {
+                        Image(systemName: symbol).font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(volume.muted ? Color(nsColor: .secondaryLabelColor) : .black.opacity(0.75))
+                            .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+                            .animation(reduceMotion ? nil : .default, value: symbol)
+                            .frame(width: 26, height: 26).contentShape(Circle())
+                    }.buttonStyle(.plain).disabled(!volume.canMute)
+                        .help(volume.muted ? "取消静音" : "静音")
+                        .accessibilityLabel(volume.muted ? "取消静音" : "静音")
+                }
+            Text(label).font(.system(size: 11, weight: .medium)).monospacedDigit()
+                .foregroundStyle(.secondary).frame(width: 32, alignment: .trailing)
+                .accessibilityHidden(true)
+        }.frame(height: 28)
+    }
+}
+private struct VolumeScrubber: View {
+    let level: Float, muted: Bool, label: String, adjustable: Bool
+    let onAdjust: (Float) -> Void
+    @Environment(\.colorScheme) private var colorScheme
+    @FocusState private var focused: Bool
+    private var dark: Bool { colorScheme == .dark }
+    private let diameter: CGFloat = 26
+
+    var body: some View {
+        GeometryReader { geometry in
+            let travel = max(0, geometry.size.width - diameter)
+            let fillWidth = diameter + CGFloat(max(0, min(1, level))) * travel
+            ZStack(alignment: .leading) {
+                Capsule().fill(dark ? .white.opacity(0.10) : .black.opacity(0.08))
+                    .overlay { Capsule().strokeBorder(.primary.opacity(0.08), lineWidth: 0.5) }
+                Capsule().fill(.white.opacity(muted ? 0.25 : (dark ? 0.88 : 0.96)))
+                    .frame(width: fillWidth)
+                    .shadow(color: .black.opacity(dark ? 0.20 : 0.12), radius: 2, y: 0.5)
+            }
+            .overlay {
+                if focused && adjustable { Capsule().strokeBorder(.primary.opacity(0.55), lineWidth: 1).padding(-1) }
+            }
+            .contentShape(Capsule())
+            .gesture(DragGesture(minimumDistance: 0).onChanged { value in
+                guard adjustable, travel > 0 else { return }
+                focused = true
+                setLevel(Float((value.location.x - diameter) / travel))
+            })
+        }.frame(height: diameter)
+        .focusable(adjustable, interactions: .edit).focused($focused).focusEffectDisabled()
+        .onKeyPress(keys: [.leftArrow, .downArrow, .rightArrow, .upArrow]) { press in
+            guard adjustable else { return .ignored }
+            step(press.key == .leftArrow || press.key == .downArrow ? -0.05 : 0.05)
+            return .handled
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("输出音量").accessibilityValue(label)
+        .accessibilityAdjustableAction { direction in
+            switch direction {
+            case .increment: step(0.05)
+            case .decrement: step(-0.05)
+            @unknown default: break
+            }
+        }
+        .disabled(!adjustable)
+    }
+
+    private func step(_ delta: Float) { setLevel(level + delta) }
+    private func setLevel(_ value: Float) {
+        let next = max(0, min(1, value))
+        if adjustable && (next != level || (muted && next > 0)) { onAdjust(next) }
+    }
+}
 private struct AudioInputRow: View {
     let inputs: [ListedInput]
     let lockedUID: String?, lockedName: String?
@@ -59,35 +123,63 @@ private struct AudioInputRow: View {
         if let lockedUID { return inputs.first { $0.uid == lockedUID }?.name ?? "等待 \(lockedName ?? "已锁定麦克风")" }
         return (inputs.first(where: \.isCurrent) ?? inputs.first)?.name ?? "默认输入" }
     var body: some View { PanelRow(height: 34) {
-            PanelIcon(symbol: isLocked ? "mic.fill" : "mic", symbolPointSize: 14)
+            PanelIcon(symbol: isLocked ? "mic.fill" : "mic", symbolPointSize: 14, active: isLocked)
             VStack(alignment: .leading, spacing: 1) { HStack(spacing: 4) {
                     Text("麦克风")
-                    if isLocked { Text("已锁定").font(.system(size: 10, weight: .medium)).foregroundStyle(.blue) } }
+                    if isLocked {
+                        Label("已锁定", systemImage: "lock.fill").font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(Color(nsColor: .labelColor)).padding(.horizontal, 6).padding(.vertical, 2)
+                            .glassEffect(.clear, in: .capsule)
+                    } }
                 panelSecondaryText(subtitle).lineLimit(1) }
             Spacer(minLength: 4)
             Menu {
                 ForEach(inputs) { input in checkedMenuButton(input.name, checked: input.isCurrent) { onSelect(input) } }
                 Divider(); Button(isLocked ? "取消锁定麦克风" : "锁定当前麦克风（防蓝牙降音质）", action: onToggleLock)
             } label: {
-                HStack(spacing: 3) {
-                    Text("切换"); Image(systemName: "chevron.up.chevron.down").font(.system(size: 9))
-                }.font(PanelLayout.secondaryFont).foregroundStyle(.secondary)
-            }.menuStyle(.borderlessButton).controlSize(.small).fixedSize().help("选择或锁定默认麦克风").accessibilityLabel("麦克风输入") } } }
+                PanelMenuLabel(title: "切换")
+            }.panelGlassMenu().help("选择或锁定默认麦克风").accessibilityLabel("麦克风输入") } } }
+struct PanelMenuLabel: View {
+    let title: String
+    var body: some View {
+        Text(title)
+            .font(PanelLayout.secondaryFont)
+            .foregroundStyle(Color(nsColor: .labelColor))
+    }
+}
+struct PanelActionPill: View {
+    let title: String
+    var body: some View {
+        Text(title).font(.system(size: 11, weight: .medium)).foregroundStyle(Color(nsColor: .labelColor))
+            .padding(.horizontal, 8).padding(.vertical, 3)
+            .glassEffect(.regular.interactive(), in: .capsule)
+    }
+}
+extension Menu {
+    func panelGlassMenu() -> some View {
+        menuStyle(.borderlessButton).menuIndicator(.visible).controlSize(.small).fixedSize()
+            .padding(.horizontal, 8).padding(.vertical, 3).glassEffect(.regular.interactive(), in: .capsule)
+    }
+}
 struct PanelDisclosure<Content: View>: View {
     let title: String
     @Binding var expanded: Bool
     @ViewBuilder let content: () -> Content
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View { VStack(spacing: 0) {
             Button { expanded.toggle() } label: { PanelRow(height: 28) {
-                    Image(systemName: expanded ? "chevron.down" : "chevron.right").font(.system(size: 10, weight: .medium))
+                    Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: expanded)
                         .frame(width: PanelLayout.iconSize)
                     Text(title).font(PanelLayout.secondaryFont); Spacer(minLength: 0)
                 }.foregroundStyle(.secondary)
-            }.buttonStyle(PanelActionStyle()).accessibilityValue(expanded ? "已展开" : "已收起")
+            }.buttonStyle(.plain).accessibilityValue(expanded ? "已展开" : "已收起")
             if expanded { VStack(spacing: 0, content: content) } } } }
 struct SoundOutputRow: View {
     let item: OutputItem
     let onUse: () -> Void, onDisconnect: () -> Void
+    @State private var hovered = false
     private var canDisconnect: Bool { item.bluetoothAddress != nil && item.connected }
     private var status: String {
         if let failure = item.failure {
@@ -109,17 +201,13 @@ struct SoundOutputRow: View {
             Image(systemName: "checkmark").font(.system(size: 12, weight: .semibold)).foregroundStyle(.primary)
                 .frame(width: PanelLayout.accessoryWidth)
         } else if item.bluetoothAddress != nil && !item.connected { actionChip("连接") } }
-    private func actionChip(_ title: String) -> some View {
-        Text(title).font(.system(size: 11, weight: .medium)).foregroundStyle(.primary).padding(.horizontal, 8)
-            .padding(.vertical, 2).overlay {
-                Capsule().strokeBorder(Color.primary.opacity(0.28), lineWidth: 1)
-            }.padding(.trailing, 2) }
-    var body: some View { PanelHoverRow {
+    private func actionChip(_ title: String) -> some View { PanelActionPill(title: title) }
+    var body: some View {
             PanelRow {
                 Button(action: onUse) { PanelRow {
-                        PanelIcon(symbol: item.symbolName)
+                        PanelIcon(symbol: item.symbolName, active: item.isCurrent || item.connected)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(item.name).fontWeight(item.isCurrent ? .medium : .regular).lineLimit(1)
+                            Text(item.name).foregroundStyle(.primary).fontWeight(item.isCurrent ? .semibold : .regular).lineLimit(1)
                             panelSecondaryText(status.isEmpty ? "输出" : status).lineLimit(1) }
                         Spacer(minLength: 4); trailing
                     }
@@ -130,7 +218,12 @@ struct SoundOutputRow: View {
                         Button(item.failure == .disconnection ? "重试断开蓝牙连接" : "断开蓝牙连接", action: onDisconnect)
                             .disabled(item.pending)
                     }.help("\(item.name)的连接操作").accessibilityLabel("\(item.name)的连接操作") } }
-        }.contextMenu { if canDisconnect { Button("断开蓝牙连接", action: onDisconnect).disabled(item.pending) } } } }
+        .background {
+            if item.isCurrent { PanelSurface(radius: 10, elevated: true) }
+            else if hovered && !item.pending { RoundedRectangle(cornerRadius: 10).fill(.primary.opacity(0.05)) }
+        }
+        .onHover { hovered = $0 }
+        .contextMenu { if canDisconnect { Button("断开蓝牙连接", action: onDisconnect).disabled(item.pending) } } } }
 struct PanelHeader: View {
     var state: ScreenLockState
     var keepAwake: KeepAwakeState = KeepAwakeState()
@@ -138,8 +231,11 @@ struct PanelHeader: View {
     var onToggleKeepAwake: () -> Void = {}
     var onSelectKeepAwakeDuration: (KeepAwakeDuration) -> Void = { _ in }
     var body: some View { VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 4) {
-                Text("Hasp").font(.system(size: 12, weight: .semibold)); Spacer(minLength: 8)
+            HStack(spacing: 6) {
+                Image(nsImage: HaspGlyph.menuBarImage).resizable().renderingMode(.template)
+                    .frame(width: 14, height: 14).foregroundStyle(.primary).accessibilityHidden(true)
+                Text("Hasp").font(.system(size: 13.5, weight: .semibold)).tracking(-0.2); Spacer(minLength: 8)
+                GlassEffectContainer(spacing: 6) { HStack(spacing: 6) {
                 HeaderIconButton(symbol: keepAwake.active ? "cup.and.saucer.fill" : "cup.and.saucer", pointSize: 13,
                                  label: "防休眠", identifier: "hasp.keep-awake",
                                  help: (keepAwake.active ? keepAwake.summary : "保持唤醒") + " · 右键选择时长",
@@ -150,11 +246,14 @@ struct PanelHeader: View {
                                 onSelectKeepAwakeDuration(preset) } }
                         if keepAwake.active { Divider(); Button("关闭防休眠", action: onToggleKeepAwake) } }
                 HeaderIconButton(symbol: "lock", pointSize: 14, label: "锁定屏幕", identifier: "hasp.lock-screen",
-                                 help: "锁定屏幕 · ⌃⌘Q", enabled: !state.pending, action: lock) }
-            if keepAwake.active { HStack(spacing: 6) {
-                    Text(keepAwake.summary).foregroundStyle(.secondary); Spacer(minLength: 4)
-                    Button("关闭", action: onToggleKeepAwake).buttonStyle(.plain).foregroundStyle(.blue)
-                }.font(PanelLayout.secondaryFont) }
+                                 help: "锁定屏幕 · ⌃⌘Q", enabled: !state.pending, action: lock) } } }
+            if keepAwake.active { Button(action: onToggleKeepAwake) { HStack(spacing: 6) {
+                    Circle().fill(.primary.opacity(0.55)).frame(width: 5, height: 5).accessibilityHidden(true)
+                    Text(keepAwake.summary).foregroundStyle(Color(nsColor: .secondaryLabelColor)); Spacer(minLength: 4)
+                    Text("关闭").fontWeight(.medium).foregroundStyle(Color(nsColor: .labelColor))
+                }.font(PanelLayout.secondaryFont).padding(.horizontal, 9).padding(.vertical, 5)
+                    .contentShape(Capsule()).glassEffect(.regular.interactive(), in: .capsule)
+                }.buttonStyle(.plain).accessibilityLabel("关闭防休眠").accessibilityValue(keepAwake.summary) }
             messageText(keepAwake.message); messageText(state.message) } }
     @ViewBuilder private func messageText(_ message: String?) -> some View { if let message { panelWrappedText(message) } } }
 private struct HeaderIconButton: View {
@@ -162,13 +261,9 @@ private struct HeaderIconButton: View {
     var accessibilityValue: String? = nil
     var highlighted = false, enabled = true
     var action: () -> Void
-    @State private var hovering = false
     var body: some View {
         NativeHeaderIconButton(config: self).frame(width: 28, height: 28)
-            .background(background, in: .rect(cornerRadius: 8)).onHover { hovering = $0 } }
-    private var background: Color {
-        highlighted ? Color.accentColor.opacity(hovering ? 0.2 : 0.14) : Color.primary.opacity(hovering && enabled ? 0.055 : 0)
-    } }
+            .glassEffect(.regular.interactive(enabled), in: .circle) } }
 private struct NativeHeaderIconButton: NSViewRepresentable {
     let config: HeaderIconButton
     func makeCoordinator() -> Coordinator { Coordinator(config.action) }
@@ -179,7 +274,7 @@ private struct NativeHeaderIconButton: NSViewRepresentable {
         button.setAccessibilityIdentifier(config.identifier); return button }
     func updateNSView(_ button: NSButton, context: Context) {
         context.coordinator.action = config.action; button.image = image; button.isEnabled = config.enabled
-        button.contentTintColor = config.highlighted ? .controlAccentColor : nil; button.toolTip = config.help
+        button.contentTintColor = config.highlighted ? .labelColor : .secondaryLabelColor; button.toolTip = config.help
         if let value = config.accessibilityValue { button.setAccessibilityValue(value) } }
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSButton, context: Context) -> CGSize? { .init(width: 28, height: 28) }
     private var image: NSImage {
@@ -220,15 +315,44 @@ struct MenuBarFoldSwitch: View {
 enum PanelAppearance {
     @MainActor static func apply(dark: Bool, to popover: NSPopover) {
         let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)!
-        popover.appearance = appearance; popover.contentViewController?.view.appearance = appearance } }
+        popover.appearance = appearance; popover.contentViewController?.view.appearance = appearance }
+    @MainActor static func apply(dark: Bool, to panel: NSPanel) {
+        panel.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+    }
+}
+struct PanelModule<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        content().frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 10).padding(.vertical, 9)
+            .background { PanelSurface(radius: 14) }
+    }
+}
+private struct PanelSurface: View {
+    let radius: CGFloat
+    var elevated = false
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let dark = colorScheme == .dark
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        let rim: [Color] = dark ? [.white.opacity(0.20), .white.opacity(0.05), .white.opacity(0.02)]
+                                : [.white.opacity(0.90), .white.opacity(0.35), .black.opacity(0.06)]
+        shape.fill(.white.opacity(dark ? (elevated ? 0.11 : 0.065) : (elevated ? 0.72 : 0.46)))
+            .overlay { shape.strokeBorder(LinearGradient(colors: rim, startPoint: .top, endPoint: .bottom), lineWidth: 0.5) }
+            .shadow(color: .black.opacity(dark ? 0 : 0.04), radius: 3, y: 1)
+            .allowsHitTesting(false)
+    }
+}
 enum PanelLayout {
-    static let width: CGFloat = 320, inset: CGFloat = 16
+    static let width: CGFloat = 320, inset: CGFloat = 10
     static let verticalInset: CGFloat = 10, iconSize: CGFloat = 28
     static let gap: CGFloat = 8, rowHeight: CGFloat = 44
     static let deviceRowHeight: CGFloat = 36, footerHeight: CGFloat = 30
     static let accessoryWidth: CGFloat = 22, batteryWidth: CGFloat = 32
     static let contentWidth = width - 2 * inset, textInset = iconSize + gap
-    static let footerChrome = 2 * verticalInset + 2 * gap + 1 + footerHeight
+    static let footerChrome = 2 * verticalInset + 2 * gap + footerHeight
     static let secondaryFont = Font.system(size: 11) }
 struct PanelRow<Content: View>: View {
     var height: CGFloat = PanelLayout.rowHeight
@@ -237,13 +361,13 @@ struct PanelRow<Content: View>: View {
             .frame(maxWidth: .infinity, alignment: .leading).frame(height: height).contentShape(Rectangle()) } }
 struct PanelSectionTitle: View {
     let title: String
-    var body: some View { Text(title).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+    var body: some View { Text(title).font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
             .frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, 4) } }
 struct PanelToggle: View {
     let title: String
     @Binding var isOn: Bool
     var body: some View {
-        Toggle(title, isOn: $isOn).labelsHidden().toggleStyle(.switch).controlSize(.mini).tint(.blue).fixedSize() } }
+        Toggle(title, isOn: $isOn).labelsHidden().toggleStyle(.switch).controlSize(.mini).fixedSize() } }
 struct PanelMoreMenu<Content: View>: View {
     @ViewBuilder let content: () -> Content
     var body: some View { Menu(content: content) {
@@ -254,28 +378,16 @@ struct PanelMoreMenu<Content: View>: View {
 struct PanelIcon: View {
     let symbol: String
     var image: NSImage? = nil, symbolPointSize: CGFloat = 15, symbolWeight: Font.Weight = .regular
+    var active = false
     var body: some View { Group {
-            if let image { Image(nsImage: image).resizable().interpolation(.high).scaledToFit().frame(width: 24, height: 24) }
+            if let image { Image(nsImage: image).resizable().interpolation(.high).scaledToFit().frame(width: 22, height: 22)
+                    .shadow(color: .black.opacity(0.14), radius: 1, y: 1) }
             else {
-                Image(systemName: symbol).font(.system(size: symbolPointSize, weight: symbolWeight))
-                    .symbolRenderingMode(.monochrome).foregroundStyle(.primary)
+                Image(systemName: symbol).font(.system(size: symbolPointSize, weight: active ? .medium : symbolWeight))
+                    .symbolRenderingMode(.hierarchical)
+                    .foregroundStyle(Color(nsColor: active ? .labelColor : .secondaryLabelColor))
                     .frame(width: PanelLayout.iconSize, height: PanelLayout.iconSize) }
         }.frame(width: PanelLayout.iconSize, height: PanelLayout.iconSize).accessibilityHidden(true) } }
-struct PanelHoverRow<Content: View>: View {
-    @ViewBuilder let content: () -> Content
-    var body: some View { content().padding(.horizontal, 6).modifier(PanelHoverSurface()).padding(.horizontal, -6) } }
-struct PanelActionStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label.modifier(PanelHoverSurface(pressed: configuration.isPressed)) } }
-private struct PanelHoverSurface: ViewModifier {
-    var pressed: Bool? = nil
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.isEnabled) private var isEnabled
-    @State private var hovering = false
-    func body(content: Content) -> some View {
-        let opacity = pressed != nil && !isEnabled ? 0 : (pressed == true ? 0.1 : (hovering ? 0.055 : 0))
-        return content.background(Color.primary.opacity(opacity), in: .rect(cornerRadius: 8))
-            .onHover { hovering = $0 }.animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering) } }
 enum HaspGlyph {
     static var path: CGPath {
         let path = CGMutablePath()
@@ -292,14 +404,17 @@ enum HaspGlyph {
             context.addPath(path); context.setFillColor(NSColor.black.cgColor)
             context.fillPath(); context.restoreGState()
             if activeBadge {
+                let dot = CGRect(x: 13.5, y: 13.5, width: 3.5, height: 3.5)
+                context.saveGState(); context.setBlendMode(.clear)
+                context.fillEllipse(in: dot.insetBy(dx: -1, dy: -1)); context.restoreGState()
                 context.setFillColor(NSColor.black.cgColor)
-                context.fillEllipse(in: CGRect(x: 13.5, y: 13.5, width: 3.5, height: 3.5)) }
+                context.fillEllipse(in: dot) }
             return true }
         image.isTemplate = true; image.accessibilityDescription = "Hasp"; return image } }
 @MainActor func panelNote(_ text: String, font: Font = PanelLayout.secondaryFont) -> some View {
     panelSecondaryText(text, font: font).modifier(PanelTextInset()) }
 @MainActor func panelLink(_ title: String, action: @escaping () -> Void) -> some View {
-    Button(title, action: action).buttonStyle(.plain).font(PanelLayout.secondaryFont).foregroundStyle(.blue)
+    Button(title, action: action).buttonStyle(.plain).font(PanelLayout.secondaryFont).foregroundStyle(.primary)
         .modifier(PanelTextInset()) }
 @MainActor func panelSecondaryText(_ text: String, font: Font = PanelLayout.secondaryFont) -> some View {
     Text(text).font(font).foregroundStyle(.secondary) }

@@ -1,17 +1,27 @@
 import AppKit
 import Foundation
 import SwiftUI
+import QuartzCore
 
-@MainActor final class MenuBarController: NSObject, NSPopoverDelegate {
+private final class HaspGlassPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+@MainActor final class MenuBarController: NSObject {
     private static let compatibility = MenuBarCompatibility.policy(majorVersion: ProcessInfo.processInfo.operatingSystemVersion.majorVersion)
     private static let modern = compatibility != .legacy26; private static var iconName: String { modern ? "hasp.entry.v27" : "hasp.icon" }
     private static var dividerName: String { modern ? "hasp.fold-boundary.v27" : "hasp.divider" }
-    private let statusItem: NSStatusItem; private let divider: NSStatusItem; private let popover = NSPopover()
-    private let panelDismissMonitor = PanelDismissMonitor(); private let model: AppModel; private var afterDismiss: (() -> Void)?
+    private let statusItem: NSStatusItem; private let divider: NSStatusItem; private let panel = HaspGlassPanel(
+        contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
+    private let glass = NSGlassEffectView()
+    private var panelTransition = 0
+    private var panelOpening = false, panelClosing = false
+    private let panelDismissMonitor = PanelDismissMonitor(); private let model: AppModel
     private var stateObservations: [StateObservation] = []; private var screenObserver: (any NSObjectProtocol)?
     private var preparationQueued = false; private var layoutTask: Task<Void, Never>?; private var layoutGeneration = 0
     init(model: AppModel) { self.model = model
-        // Keep the entry at normal width so the native popover can anchor correctly across displays.
+        // Keep the entry at normal width so the floating panel can anchor correctly across displays.
         if !Self.modern { Self.pin(Self.iconName, position: 0) }
         statusItem = NSStatusBar.system.statusItem(withLength: MenuBarFoldLayout.entryWidth); statusItem.autosaveName = Self.iconName
         // On macOS 27, register fresh identities in creation order so the menu-bar agent places them.
@@ -26,19 +36,18 @@ import SwiftUI
         button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         model.hotKeys.onAction = { [weak self] action in guard let self else { return }
             switch action {
-            case .togglePanel: togglePopover()
+            case .togglePanel: togglePanel()
             case .toggleFold: toggleMenuBarFoldFromShortcut()
             case .toggleAppearance: self.model.selectAppearance(self.model.isDark ? .light : .dark)
             case .toggleKeepAwake: self.model.toggleKeepAwake() } }
         model.applyMenuBarLayout = { [weak self] collapsed, completion in guard let self else { return completion("状态栏控制器不可用，请重新打开 Hasp。") }
             setSpacer(collapsed, completion: completion) }
-        model.dismissPanel = { [weak self] completion in guard let self, popover.isShown else { return completion() }
-            afterDismiss = completion; closePopover() }
-        model.presentPanel = { [weak self] in self?.showPopoverWhenReady() }
-        popover.behavior = .transient; popover.animates = false; popover.delegate = self
-        let host = NSHostingController(rootView: PanelView().environment(model))
-        host.sizingOptions = [.preferredContentSize]; popover.contentViewController = host
-        // Keep the popover material and SwiftUI content in the same appearance, regardless of the bar’s backdrop.
+        model.dismissPanel = { [weak self] completion in
+            guard let self else { return completion() }
+            closePanel(afterDismiss: completion)
+        }
+        model.presentPanel = { [weak self] in self?.showPanelWhenReady() }
+        configurePanel()
         updateAppearance(dark: model.isDark)
         stateObservations = [
             StateObservation(read: { [weak model] in _ = model?.isDark }, didChange: { [weak self] in
@@ -89,13 +98,53 @@ import SwiftUI
         // AX can report hidden or overflow items. Check ordinary icon rectangles in the entry’s display strip.
         return !frames.contains { frame in frame.intersects(screen.frame) && frame.width < screen.frame.width / 2 && abs(frame.midY - entry.midY) < 16 } }
     private static func pin(_ name: String, position: Double) { UserDefaults.standard.set(position, forKey: "NSStatusItem Preferred Position \(name)") }
-    private func preparePanelSoon() { guard !popover.isShown, !preparationQueued else { return }
+    private func configurePanel() {
+        panel.isFloatingPanel = true
+        panel.level = .popUpMenu
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.hidesOnDeactivate = false
+        panel.isMovable = false
+        panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .transient]
+
+        let host = NSHostingView(rootView: PanelView(onHeightChange: { [weak self] _ in self?.preparePanelSoon() }).environment(model))
+        host.sizingOptions = [.intrinsicContentSize]
+        host.translatesAutoresizingMaskIntoConstraints = false
+        glass.cornerRadius = 22
+        glass.style = .regular
+        glass.contentView = host
+        NSLayoutConstraint.activate([
+            host.leadingAnchor.constraint(equalTo: glass.leadingAnchor),
+            host.trailingAnchor.constraint(equalTo: glass.trailingAnchor),
+            host.topAnchor.constraint(equalTo: glass.topAnchor),
+            host.bottomAnchor.constraint(equalTo: glass.bottomAnchor)
+        ])
+        panel.contentView = glass
+    }
+    private func fittingPanelHeight() -> CGFloat {
+        guard let host = glass.contentView else { return 0 }
+        host.layoutSubtreeIfNeeded()
+        return min(ceil(host.fittingSize.height), model.settingsState.panelMaxHeight)
+    }
+    private func preparePanelSoon() {
+        guard !preparationQueued else { return }
         preparationQueued = true
-        DispatchQueue.main.async { [weak self] in guard let self else { return }
-            self.preparationQueued = false
-            guard !self.popover.isShown, let view = self.popover.contentViewController?.view else { return }
-            let start = DispatchTime.now().uptimeNanoseconds; view.layoutSubtreeIfNeeded(); _ = view.fittingSize
-            SwitchTrace.duration("panel-prepare", since: start) } }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            preparationQueued = false
+            guard !panelOpening, !panelClosing else { return }
+            let start = DispatchTime.now().uptimeNanoseconds
+            let height = fittingPanelHeight()
+            if panel.isVisible, height > 0, height != panel.frame.height {
+                var frame = panel.frame
+                frame.origin.y = frame.maxY - height
+                frame.size.height = height
+                panel.setFrame(frame, display: true)
+            }
+            SwitchTrace.duration("panel-prepare", since: start)
+        }
+    }
     func reportLayout() {
         func frame(_ item: NSStatusItem) -> [Double] { guard let rect = item.button?.window?.frame else { return [] }
             return [rect.minX, rect.minY, rect.width, rect.height] }
@@ -107,29 +156,65 @@ import SwiftUI
                                    "savedPosition": UserDefaults.standard.object(forKey: "NSStatusItem Preferred Position \(Self.iconName)") ?? NSNull()]
         let data = try! JSONSerialization.data(withJSONObject: report, options: [.sortedKeys])
         print(String(data: data, encoding: .utf8)!); fflush(stdout) }
-    func showPopoverWhenReady(attempt: Int = 0) { if (statusItem.button?.window?.frame.height ?? 0) >= 1 { return showPopover() }
+    func showPanelWhenReady(attempt: Int = 0) { if (statusItem.button?.window?.frame.height ?? 0) >= 1 { return showPanel() }
         guard attempt < 225 else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { [weak self] in self?.showPopoverWhenReady(attempt: attempt + 1) } }
-    func showPopover() { guard let button = statusItem.button, !popover.isShown else { return }
-        let limit = min(640, (button.window?.screen?.visibleFrame.height ?? 792) - 72)
-        if model.settingsState.panelMaxHeight != limit { model.settingsState.panelMaxHeight = limit }
-        updateAppearance(dark: model.isDark); popover.animates = false; let start = DispatchTime.now().uptimeNanoseconds
-        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY); SwitchTrace.duration("panel-show", since: start) }
-    private func updateAppearance(dark: Bool) { PanelAppearance.apply(dark: dark, to: popover) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { [weak self] in self?.showPanelWhenReady(attempt: attempt + 1) } }
+    private func showPanel() {
+        if panelClosing { finishClosingPanel() }
+        guard !panel.isVisible, let entry = statusItem.button?.window,
+              let screen = entry.screen ?? NSScreen.main else { return }
+        let visibleFrame = screen.visibleFrame
+        let top = entry.frame.minY - 6
+        model.settingsState.panelMaxHeight = max(1, min(640, top - visibleFrame.minY - 8))
+        updateAppearance(dark: model.isDark)
+        let start = DispatchTime.now().uptimeNanoseconds
+        model.panelDidShow()
+        let height = fittingPanelHeight(), width = PanelLayout.width
+        let x = max(visibleFrame.minX + 8, min(entry.frame.midX - width / 2, visibleFrame.maxX - 8 - width))
+        let frame = NSRect(x: x, y: top - height, width: width, height: height)
+        let animated = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        panelOpening = animated
+        panel.alphaValue = animated ? 0 : 1
+        panel.setFrame(frame.offsetBy(dx: 0, dy: animated ? 4 : 0), display: true)
+        panel.orderFrontRegardless()
+        panel.makeKey()
+        startPanelDismissMonitor()
+        if animated {
+            let transition = panelTransition
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.16
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                panel.animator().alphaValue = 1
+                panel.animator().setFrame(frame, display: true)
+            } completionHandler: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.panelTransition == transition else { return }
+                    self.panelOpening = false
+                    self.preparePanelSoon()
+                }
+            }
+        }
+        SwitchTrace.duration("panel-show", since: start)
+    }
+    private func updateAppearance(dark: Bool) { PanelAppearance.apply(dark: dark, to: panel) }
     private func updateStatusItemImage(keepAwakeActive: Bool) { statusItem.button?.image = HaspGlyph.menuBarImage(activeBadge: keepAwakeActive)
         statusItem.button?.toolTip = keepAwakeActive ? "Hasp · 防休眠中" : "Hasp" }
     @objc private func handleStatusItemClick() { guard statusItem.button != nil else { return }
         let event = NSApp.currentEvent; let isSecondary = event?.type == .rightMouseUp || (event?.type == .leftMouseUp && event?.modifierFlags.contains(.control) == true)
-        guard isSecondary else { return togglePopover() }
-        closePopover(); toggleMenuBarFoldFromShortcut() }
+        guard isSecondary else { return togglePanel() }
+        closePanel(); toggleMenuBarFoldFromShortcut() }
     private func toggleMenuBarFoldFromShortcut() { guard !model.menuState.layoutPending else { return }
         let next = model.menuState.recoveryPending ? false : !model.menuBarFolded; model.setMenuBarFolded(next) }
     private func handlePanelKeyDown(_ event: NSEvent) -> PanelKeyHandling {
-        guard let panel = popover.contentViewController?.view.window, event.window === panel else { return .passThrough }
+        guard event.window === panel else { return .passThrough }
         let textView = panel.firstResponder as? NSTextView
         if textView?.hasMarkedText() == true { return .passThrough }
-        guard model.menuBarFolded, !model.menuBarIcons.isEmpty else { return .defaultDismiss }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if flags.intersection([.command, .shift, .control, .option]) == .command, event.charactersIgnoringModifiers == "," {
+            model.openSettings()
+            return .consume
+        }
+        guard model.menuBarFolded, !model.menuBarIcons.isEmpty else { return .defaultDismiss }
         if flags.contains(.command), event.keyCode == 3 { model.menuState.searchActive = true; return .consume }
         let searching = model.menuState.searchActive || !model.menuState.searchQuery.isEmpty
         if event.keyCode == 53, searching { model.clearMenuBarSearch(); return .consume }
@@ -140,33 +225,59 @@ import SwiftUI
             default: break
             }
         }
+        // AppKit encodes arrows as private-use characters. Leave them to the focused control.
+        if (123...126).contains(event.keyCode) { return .passThrough }
         if textView == nil, flags.isDisjoint(with: [.command, .control, .option]),
            model.editMenuBarSearchWithoutFieldEditor(characters: event.characters, backspace: event.keyCode == 51) { return .consume }
         return .defaultDismiss }
-    @objc private func togglePopover() { guard statusItem.button != nil else { return }
-        if popover.isShown { closePopover() } else { showPopover() } }
-    private func closePopover() { guard popover.isShown else { return }
-        popover.animates = false; popover.performClose(nil) }
-    func popoverWillShow(_ notification: Notification) { model.panelDidShow() }
-    func popoverDidShow(_ notification: Notification) { panelDismissMonitor.start(isPanelWindow: { [weak self] window in
-            guard let panel = self?.popover.contentViewController?.view.window else { return false }
+    private func togglePanel() {
+        if panel.isVisible && !panelClosing { closePanel() } else { showPanel() }
+    }
+    private func closePanel(afterDismiss: (() -> Void)? = nil) {
+        guard panel.isVisible else { afterDismiss?(); return }
+        if afterDismiss != nil || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            finishClosingPanel()
+            afterDismiss?()
+            return
+        }
+        guard !panelClosing else { return }
+        panelClosing = true
+        panelTransition += 1
+        let transition = panelTransition
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.10
+            panel.animator().alphaValue = 0
+        } completionHandler: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.panelTransition == transition else { return }
+                self.finishClosingPanel()
+            }
+        }
+    }
+    private func finishClosingPanel() {
+        panelTransition += 1
+        panel.orderOut(nil)
+        panelDismissMonitor.stop()
+        (panelOpening, panelClosing) = (false, false)
+        model.panelDidClose()
+    }
+    private func startPanelDismissMonitor() { panelDismissMonitor.start(isPanelWindow: { [weak self] window in
+            guard let panel = self?.panel else { return false }
             var candidate = window
             while let current = candidate {
                 if current === panel { return true }
                 candidate = current.parent }
-            return false }, containsPanelPoint: { [weak self] point in self?.popover.contentViewController?.view.window?.frame.contains(point) ?? false
+            return false }, containsPanelPoint: { [weak self] point in self?.panel.frame.contains(point) ?? false
         }, containsEntryPoint: { [weak self] point in self?.entryContains(point) ?? false },
-        containsMenuPoint: { [weak self] point in let panel = self?.popover.contentViewController?.view.window
+        containsMenuPoint: { [weak self] point in let panel = self?.panel
             return NSApp.windows.contains { window in window !== panel && window.isVisible && window.level >= .popUpMenu && window.frame.contains(point) }
-        }, handleKey: { [weak self] event in self?.handlePanelKeyDown(event) ?? .passThrough }, close: { [weak self] in self?.closePopover() }) }
+        }, handleKey: { [weak self] event in self?.handlePanelKeyDown(event) ?? .passThrough }, close: { [weak self] in self?.closePanel() }) }
     private func entryContains(_ point: CGPoint) -> Bool { if statusItem.button?.window?.frame.contains(point) == true { return true }
         // Check Hasp’s own view tree for entry windows mirrored on other displays.
         func hasEntry(_ view: NSView) -> Bool {
             if let button = view as? NSStatusBarButton, button.toolTip?.hasPrefix("Hasp") == true { return true }
             return view.subviews.contains(where: hasEntry) }
         return NSApp.windows.contains { window in window.isVisible && window.frame.contains(point) && window.contentView.map(hasEntry) == true } }
-    func popoverDidClose(_ notification: Notification) { panelDismissMonitor.stop(); model.panelDidClose()
-        let completion = afterDismiss; afterDismiss = nil; completion?() }
 }
 
 @MainActor enum SettingsWindow {
@@ -174,7 +285,9 @@ import SwiftUI
     static func show(model: AppModel) {
         if window == nil { let host = NSHostingController(rootView: SettingsView().environment(model))
             let window = NSWindow(contentViewController: host); window.title = "Hasp"
-            window.identifier = NSUserInterfaceItemIdentifier("hasp.settings"); window.styleMask = [.titled, .closable, .resizable]
+            window.identifier = NSUserInterfaceItemIdentifier("hasp.settings"); window.styleMask = [.titled, .closable, .resizable, .fullSizeContentView]
+            window.titlebarAppearsTransparent = true; window.toolbarStyle = .unified
+            window.isOpaque = false; window.backgroundColor = .clear
             window.isReleasedWhenClosed = false; window.setContentSize(NSSize(width: 560, height: 540))
             window.contentMinSize = NSSize(width: 520, height: 460); self.window = window }
         NSApp.activate(); window?.center(); window?.makeKeyAndOrderFront(nil) }
@@ -323,7 +436,7 @@ private enum Probe {
         } else { model.start(); model.restoreSavedFoldOnLaunch() }
         if CommandLine.arguments.contains("--diagnose-menu-layout") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.controller?.reportLayout() } }
-        if CommandLine.arguments.contains("--open-panel") { controller?.showPopoverWhenReady() } }
+        if CommandLine.arguments.contains("--open-panel") { controller?.showPanelWhenReady() } }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply { model.stopKeepAwake(); model.hotKeys.unregisterAll()
         AudioOutputService.stopWatching { [weak self] in
             guard let self, ProcessInfo.processInfo.operatingSystemVersion.majorVersion == 27 else {
