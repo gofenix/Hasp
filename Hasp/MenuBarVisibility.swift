@@ -1,137 +1,71 @@
-import Foundation
+import AppKit
+import ApplicationServices
 import CoreFoundation
 import Darwin
+import Foundation
+import OSLog
+import Synchronization
 
-/// macOS 27's native per-application visibility records. This codec edits
-/// only isAllowed; opaque locations, unknown rows and other fields survive.
+/// macOS 27 visibility codec. Changes to isAllowed preserve unknown rows, fields, and opaque locations.
 struct MenuBarVisibilityRecords {
-    private var rows: [Any]
-    init(data: Data) throws {
-        guard let rows = try PropertyListSerialization.propertyList(from: data, format: nil) as? [Any],
-              rows.count.isMultiple(of: 2) else { throw MenuBarVisibilityError.format }
-        self.rows = rows
-        // Reject ambiguous duplicate owners and malformed known values before
-        // touching system preferences. Unknown key kinds are preserved.
-        var seen = Set<String>()
-        for i in stride(from: 0, to: rows.count, by: 2) {
-            guard let owner = Self.owner(rows[i]) else { continue }
-            guard seen.insert(owner).inserted, let value = rows[i + 1] as? [String: Any],
-                  let allowed = value["isAllowed"] as? NSNumber,
+    private let rows: [Any]
+    private struct Entry {
+        let index: Int; let value: [String: Any]; let allowed: Bool }
+    private let entries: [String: Entry]
+    init(data: Data) throws { guard let rows = try PropertyListSerialization.propertyList(from: data, format: nil) as? [Any],
+              rows.count.isMultiple(of: 2) else { throw MenuBarVisibilityError.format }; var entries: [String: Entry] = [:]
+        for index in stride(from: 0, to: rows.count, by: 2) { guard let owner = Self.owner(rows[index]) else { continue }
+            guard entries[owner] == nil, let value = rows[index + 1] as? [String: Any], let allowed = value["isAllowed"] as? NSNumber,
                   CFGetTypeID(allowed) == CFBooleanGetTypeID() else { throw MenuBarVisibilityError.format }
-        }
-    }
-    private static func owner(_ row: Any) -> String? {
-        ((row as? [String: Any])?["bundle"] as? [String: Any])?["_0"] as? String
-    }
-    var states: [String: Bool] {
-        var result: [String: Bool] = [:]
-        for i in stride(from: 0, to: rows.count, by: 2) {
-            if let owner = Self.owner(rows[i]), let value = rows[i + 1] as? [String: Any], let allowed = value["isAllowed"] as? Bool {
-                result[owner] = allowed
-            }
-        }
-        return result
-    }
-    /// Bundle identifiers only; no unrelated preference values or app content.
-    var diagnosticRows: [[String: Any]] {
-        stride(from: 0, to: rows.count, by: 2).compactMap { i in
-            guard let owner = Self.owner(rows[i]), let value = rows[i + 1] as? [String: Any] else { return nil }
-            let locations = (value["menuItemLocations"] as? [Any] ?? []).compactMap(Self.owner)
-            return ["owner": owner, "allowed": value["isAllowed"] as? Bool ?? true,
-                    "itemOwners": locations, "locationOwner": Self.owner(value["location"] as Any) ?? ""]
-        }
-    }
-    /// How each requested owner maps onto native switches. Callers that fold
-    /// the whole bar require a complete mapping; an app that appeared after the
-    /// fold may legitimately have no record yet, so the same resolution also
-    /// reports the parts that are merely pending or genuinely shared.
+            entries[owner] = Entry(index: index + 1, value: value, allowed: allowed.boolValue) }
+        self.rows = rows; self.entries = entries }
+    private static func owner(_ row: Any) -> String? { ((row as? [String: Any])?["bundle"] as? [String: Any])?["_0"] as? String }
+    private var knownRows: [(key: String, value: Entry)] { entries.sorted { $0.value.index < $1.value.index } }
+    var states: [String: Bool] { entries.mapValues(\.allowed) }
+    /// Bundle identifiers only, with no unrelated preference values or app content.
+    var diagnosticRows: [[String: Any]] { knownRows.map { owner, entry in let value = entry.value; let locations = (value["menuItemLocations"] as? [Any] ?? []).compactMap(Self.owner)
+            return ["owner": owner, "allowed": entry.allowed, "itemOwners": locations, "locationOwner": Self.owner(value["location"] as Any) ?? ""] } }
+    /// Resolved native switches and owners, with missing records and unsafe shared switches reported separately.
     struct OwnerMapping {
-        var controls: Set<String> = []
-        var matched: Set<String> = []
-        var unmapped: Set<String> = []
-        var conflicts: Set<String> = []
-    }
-
-    /// AX reports the process rendering an item, while Control Center may
-    /// store its switch under the enclosing application. Resolve the native
-    /// relationship instead of inventing an ineffective helper-app switch.
-    /// Multiple records can reference the same item; all must be considered.
-    func resolve(_ requested: Set<String>, applicationIdentity: (String) -> String? = { _ in nil }) -> OwnerMapping {
-        let requestedItems = requested.filter(MenuBarVisibilityTransaction.mayHide)
-        var mapping = OwnerMapping()
-        guard !requestedItems.isEmpty else { return mapping }
-        // AX can report only the helper or only the parent. Native records may
-        // retain both, including a second switch for a helper. Include aliases
-        // only when installed bundle metadata proves they belong to the same
-        // enclosing application; a shared identifier prefix is not evidence.
-        let applications = Set(requestedItems.compactMap(applicationIdentity))
-        var items = requestedItems
-        if !applications.isEmpty {
-            for i in stride(from: 0, to: rows.count, by: 2) {
-                guard let owner = Self.owner(rows[i]), let value = rows[i + 1] as? [String: Any] else { continue }
-                let associated = (value["menuItemLocations"] as? [Any] ?? []).compactMap(Self.owner)
-                for candidate in associated + [owner] where MenuBarVisibilityTransaction.mayHide(candidate) {
-                    if let application = applicationIdentity(candidate), applications.contains(application) {
-                        items.insert(candidate)
-                    }
-                }
-            }
-        }
-        var found = Set<String>()
-        for i in stride(from: 0, to: rows.count, by: 2) {
-            guard let owner = Self.owner(rows[i]), let value = rows[i + 1] as? [String: Any] else { continue }
-            let associated = Set((value["menuItemLocations"] as? [Any] ?? []).compactMap(Self.owner))
-            let matches = items.intersection(associated.union([owner]))
-            guard !matches.isEmpty else { continue }
-            // Never hide Hasp through a parent's record, or hide an unrelated
-            // sibling just because it shares a record with a requested item.
-            guard MenuBarVisibilityTransaction.mayHide(owner),
-                  associated.allSatisfy({ MenuBarVisibilityTransaction.mayHide($0) && items.contains($0) }) else {
-                mapping.conflicts.formUnion(matches)
-                continue
-            }
-            found.formUnion(matches)
-            mapping.controls.insert(owner)
-        }
-        mapping.matched = found
-        mapping.unmapped = items.subtracting(found).subtracting(mapping.conflicts)
-        return mapping
-    }
-
-    func controllingOwners(for requested: Set<String>, applicationIdentity: (String) -> String? = { _ in nil }) throws -> Set<String> {
-        let mapping = resolve(requested, applicationIdentity: applicationIdentity)
-        guard mapping.conflicts.isEmpty else { throw MenuBarVisibilityError.sharedOwner }
-        guard mapping.unmapped.isEmpty else { throw MenuBarVisibilityError.unmappedOwner }
-        return mapping.controls
-    }
-    func changing(_ changes: [String: Bool]) throws -> Data {
-        var next = rows
-        var missing = changes
-        for i in stride(from: 0, to: next.count, by: 2) {
-            guard let owner = Self.owner(next[i]), let allowed = missing.removeValue(forKey: owner),
-                  var value = next[i + 1] as? [String: Any] else { continue }
-            value["isAllowed"] = allowed
-            next[i + 1] = value
-        }
-        for owner in missing.keys.sorted() {
-            let key: [String: Any] = ["bundle": ["_0": owner]]
-            next += [key, ["isAllowed": missing[owner]!, "location": key, "menuItemLocations": [key]] as [String: Any]]
-        }
-        return try PropertyListSerialization.data(fromPropertyList: next, format: .binary, options: 0)
-    }
+        var controls: Set<String> = []; var matched: Set<String> = []
+        var unmapped: Set<String> = []; var conflicts: Set<String> = [] }
+    /// Control Center can store a helper’s switch under its enclosing app. Resolve every native record linked to the item.
+    func resolve(_ requested: Set<String>, excluded: Set<String> = [], applicationIdentity: (String) -> String? = { _ in nil }) -> OwnerMapping {
+        let mayHide = MenuBarVisibilityTransaction.mayHide; let excludedApps = Set(excluded.compactMap(applicationIdentity))
+        func isExcluded(_ owner: String) -> Bool { excluded.contains(owner) || applicationIdentity(owner).map(excludedApps.contains) == true }
+        var unresolved = requested.filter { mayHide($0) && !isExcluded($0) }; var mapping = OwnerMapping()
+        guard !unresolved.isEmpty else { return mapping }
+        struct Switch {
+            let owner: String; let members: Set<String>
+            let applications: Set<String>; let isSafe: Bool }
+        var switches = knownRows.map { owner, entry in let raw = entry.value["menuItemLocations"]; let locations = raw as? [Any] ?? []
+            let associated = locations.compactMap(Self.owner); let members = Set(associated).union([owner])
+            let applications = Set(members.filter(mayHide).compactMap(applicationIdentity)); let understood = (raw == nil || raw is [Any]) && associated.count == locations.count
+            return Switch(owner: owner, members: members, applications: applications, isSafe: understood && members.allSatisfy(mayHide)) }
+        // Group linked records and bundle aliases, including absent AX items. Skip groups that contain system, Hasp, or pinned owners.
+        while let seed = unresolved.first { var members: Set<String> = [seed]
+            var applications = Set([seed].compactMap(applicationIdentity)); var group: [Switch] = []
+            while true { let linked = switches.filter { !$0.members.isDisjoint(with: members) || !$0.applications.isDisjoint(with: applications) }
+                if linked.isEmpty { break }
+                let found = Set(linked.map(\.owner)); switches.removeAll { found.contains($0.owner) }
+                members.formUnion(linked.flatMap(\.members)); applications.formUnion(linked.flatMap(\.applications))
+                group += linked }
+            let targets = unresolved.filter { item in members.contains(item) || applicationIdentity(item).map(applications.contains) == true }
+            unresolved.subtract(targets); let overlapsExcluded = !members.isDisjoint(with: excluded) || !applications.isDisjoint(with: excludedApps)
+            if group.isEmpty { mapping.unmapped.formUnion(targets) } else if group.allSatisfy(\.isSafe) && !overlapsExcluded {
+                mapping.controls.formUnion(group.map(\.owner)); mapping.matched.formUnion(targets)
+            } else { mapping.conflicts.formUnion(targets) } }; return mapping }
+    func changing(_ changes: [String: Bool]) throws -> Data { var next = rows
+        for (owner, allowed) in changes.sorted(by: { $0.key < $1.key }) {
+            if let entry = entries[owner] { var value = entry.value; value["isAllowed"] = allowed; next[entry.index] = value
+            } else { let key: [String: Any] = ["bundle": ["_0": owner]]; next += [key, ["isAllowed": allowed, "location": key, "menuItemLocations": [key]] as [String: Any]] } }
+        return try PropertyListSerialization.data(fromPropertyList: next, format: .binary, options: 0) }
 }
-
 enum MenuBarVisibilityError: LocalizedError {
-    case access, format, save, command, confirmation, layout, unreadableLayout, rollback, unmappedOwner, sharedOwner
+    case access, format, save, command, confirmation, layout, unreadableLayout, rollback, unmappedOwner
     /// Only permission or configuration-access failures should open Settings → 权限.
-    var opensPermissions: Bool {
-        switch self {
-        case .access, .unreadableLayout, .rollback: return true
-        case .format, .save, .command, .confirmation, .layout, .unmappedOwner, .sharedOwner: return false
-        }
-    }
-    var errorDescription: String? {
-        switch self {
+    var opensPermissions: Bool { [.access, .unreadableLayout, .rollback].contains(self) }
+    var errorDescription: String? { switch self {
         case .access: return "需要允许 Hasp 访问菜单栏配置。请在「设置 → 权限 → 菜单栏配置访问」中打开完整磁盘访问设置，添加并启用 Hasp。"
         case .format: return "当前系统的菜单栏配置格式尚未适配，未继续修改。"
         case .save: return "无法保存折叠恢复记录，未开始隐藏图标。"
@@ -140,254 +74,337 @@ enum MenuBarVisibilityError: LocalizedError {
         case .layout: return "系统设置已更新，但图标仍可见，已恢复原状。"
         case .unreadableLayout: return "无法确认实际折叠效果，请检查辅助功能权限。已尝试恢复。"
         case .rollback: return "图标恢复尚未完成。请恢复菜单栏配置访问权限，再关闭折叠；恢复记录已保留。"
-        case .unmappedOwner: return "未能匹配部分图标的系统显示开关，未开始折叠。请刷新状态栏名单后重试。"
-        case .sharedOwner: return "部分图标与 Hasp 或名单外的图标共用系统显示开关，无法单独折叠，未继续修改。"
-        }
-    }
+        case .unmappedOwner: return "未能匹配部分图标的系统显示开关，未开始折叠。请刷新状态栏名单后重试。" } }
 }
-
 protocol MenuBarVisibilityStorage: AnyObject {
     func read() throws -> Data
     func write(_ records: Data) throws
     func journal() throws -> [String: Bool]
     func saveJournal(_ originals: [String: Bool]) throws
 }
-
 /// A serial worker owns this transaction. A durable journal precedes any hide,
 /// and restoration merges only our changes into the latest native records.
 final class MenuBarVisibilityTransaction {
     private let storage: MenuBarVisibilityStorage
     init(storage: MenuBarVisibilityStorage) { self.storage = storage }
-    static func mayHide(_ owner: String) -> Bool {
-        !owner.isEmpty && owner != "app.hasp.menu" && !owner.hasPrefix("app.hasp.menu.") && !owner.hasPrefix("com.apple.")
-    }
-
+    static func mayHide(_ owner: String) -> Bool { !owner.isEmpty && owner != "app.hasp.menu" && !owner.hasPrefix("app.hasp.menu.") && !owner.hasPrefix("com.apple.") }
     struct PreparedFold {
-        let records: MenuBarVisibilityRecords
-        let originals: [String: Bool]
-        let controls: Set<String>
-        var desired: [String: Bool] { originals.mapValues { _ in false } }
-    }
-
-    func prepare(owners: Set<String>, applicationIdentity: (String) -> String? = { _ in nil }) throws -> PreparedFold {
-        let records = try MenuBarVisibilityRecords(data: storage.read())
-        var originals = try storage.journal()
-        let states = records.states
-        let controls = try records.controllingOwners(for: owners, applicationIdentity: applicationIdentity)
-        for owner in controls where originals[owner] == nil && states[owner] == true {
-            originals[owner] = true
-        }
-        return PreparedFold(records: records, originals: originals, controls: controls)
-    }
-    func stage(_ plan: PreparedFold) throws {
-        guard !plan.originals.isEmpty else { return }
-        do { try storage.saveJournal(plan.originals) } catch { throw MenuBarVisibilityError.save }
-    }
-    func commit(_ plan: PreparedFold) throws {
-        let desired = plan.desired
-        if desired.contains(where: { plan.records.states[$0.key] != $0.value }) {
-            try storage.write(plan.records.changing(desired))
-        }
-    }
-    func verify(_ plan: PreparedFold) throws {
-        guard !plan.desired.isEmpty else { return }
-        let actual = try MenuBarVisibilityRecords(data: storage.read()).states
-        guard plan.desired.allSatisfy({ actual[$0.key] == $0.value }) else { throw MenuBarVisibilityError.confirmation }
-    }
-
-    func fold(owners: Set<String>, applicationIdentity: (String) -> String? = { _ in nil }, confirm: () -> Bool?) throws {
-        let plan = try prepare(owners: owners, applicationIdentity: applicationIdentity)
+        let records: MenuBarVisibilityRecords; let originals: [String: Bool]
+        let controls: Set<String>; let targetOwners: Set<String>; let skippedOwners: Set<String>
+        var desired: [String: Bool] { originals.filter { controls.contains($0.key) }.mapValues { _ in false } } }
+    func prepare(owners: Set<String>, excluded: Set<String> = [], applicationIdentity: (String) -> String? = { _ in nil }) throws -> PreparedFold {
+        let records = try readRecords(); var originals = try storage.journal(); let states = records.states
+        let mapping = records.resolve(owners, excluded: excluded, applicationIdentity: applicationIdentity)
+        guard mapping.unmapped.isEmpty else { throw MenuBarVisibilityError.unmappedOwner }
+        for owner in mapping.controls where originals[owner] == nil && states[owner] == true { originals[owner] = true }
+        return PreparedFold(records: records, originals: originals, controls: mapping.controls,
+                            targetOwners: owners.intersection(mapping.matched), skippedOwners: owners.intersection(mapping.conflicts)) }
+    func stage(_ plan: PreparedFold) throws { if !plan.originals.isEmpty { try stageJournal(plan.originals) } }
+    private func stageJournal(_ originals: [String: Bool]) throws { do { try storage.saveJournal(originals) } catch { throw MenuBarVisibilityError.save } }
+    func commit(_ plan: PreparedFold) throws { try writeChanges(plan.desired, to: plan.records) }
+    func verify(_ plan: PreparedFold) throws { try verifyChanges(plan.desired, failure: .confirmation) }
+    private func readRecords() throws -> MenuBarVisibilityRecords { try .init(data: storage.read()) }
+    private func writeChanges(_ desired: [String: Bool], to records: MenuBarVisibilityRecords) throws { let actual = records.states
+        if desired.contains(where: { actual[$0.key] != $0.value }) { try storage.write(records.changing(desired)) } }
+    private func verifyChanges(_ desired: [String: Bool], failure: MenuBarVisibilityError) throws { guard !desired.isEmpty else { return }; let actual = try readRecords().states
+        guard desired.allSatisfy({ actual[$0.key] == $0.value }) else { throw failure } }
+    func fold(owners: Set<String>, excluded: Set<String> = [], applicationIdentity: (String) -> String? = { _ in nil }, confirm: () -> Bool?) throws {
+        let plan = try prepare(owners: owners, excluded: excluded, applicationIdentity: applicationIdentity)
         guard !plan.controls.isEmpty else { return }
         try stage(plan)
-        do {
-            try commit(plan)
-            try verify(plan)
+        do { try commit(plan); try verify(plan)
             switch confirm() {
             case true?: return
             case false?: throw MenuBarVisibilityError.layout
-            case nil: throw MenuBarVisibilityError.unreadableLayout
-            }
-        } catch {
-            let failure = error
+            case nil: throw MenuBarVisibilityError.unreadableLayout } } catch { let failure = error
             do { try restore() } catch { throw MenuBarVisibilityError.rollback }
-            throw failure
-        }
-    }
-
-    /// Owners that a later fold can pick up, and owners whose native switch
-    /// does not exist yet because Control Center has not recorded the app.
+            throw failure } }
+    /// Unrecorded owners remain pending until Control Center creates their switches.
     struct ExtendOutcome {
-        var hidden: Set<String> = []
-        var pending: Set<String> = []
-    }
-
-    /// Fold owners that appeared after an earlier fold. Only newly owned
-    /// switches are staged and written; a failure rolls back this batch alone
-    /// and leaves the existing fold and its recovery journal intact.
-    func extend(owners: Set<String>, applicationIdentity: (String) -> String? = { _ in nil }) throws -> ExtendOutcome {
-        let records = try MenuBarVisibilityRecords(data: storage.read())
-        let originals = try storage.journal()
-        let mapping = records.resolve(owners, applicationIdentity: applicationIdentity)
-        // A record shared with an unrelated app or with Hasp cannot be split;
-        // retrying will not change that, so it stays a real failure.
-        guard mapping.conflicts.isEmpty else { throw MenuBarVisibilityError.sharedOwner }
-        // No record yet is normal for an app that just appeared: report it as
-        // pending so the caller can retry instead of undoing the whole fold.
-        guard !mapping.controls.isEmpty else { return ExtendOutcome(pending: mapping.unmapped) }
-        let states = records.states
-        // Owners already in the journal were folded by an earlier batch;
-        // writing them again would only repeat identical native values.
-        let added = mapping.controls.subtracting(originals.keys)
-        let desired = Dictionary(uniqueKeysWithValues: added.filter { states[$0] == true }.map { ($0, false) })
-        guard !desired.isEmpty else { return ExtendOutcome(pending: mapping.unmapped) }
-        var next = originals
-        for owner in desired.keys { next[owner] = true }
-        do { try storage.saveJournal(next) } catch { throw MenuBarVisibilityError.save }
-        do {
-            try storage.write(records.changing(desired))
-            let actual = try MenuBarVisibilityRecords(data: storage.read()).states
-            guard desired.allSatisfy({ actual[$0.key] == $0.value }) else { throw MenuBarVisibilityError.confirmation }
-        } catch {
-            let failure = error
-            do {
-                let current = try MenuBarVisibilityRecords(data: storage.read())
-                let undo = desired.keys.filter { current.states[$0] != true }
-                if !undo.isEmpty {
-                    try storage.write(current.changing(Dictionary(uniqueKeysWithValues: undo.map { ($0, true) })))
-                }
-                try storage.saveJournal(originals)
-            } catch { throw MenuBarVisibilityError.rollback }
-            throw failure
-        }
-        return ExtendOutcome(hidden: Set(desired.keys), pending: mapping.unmapped)
-    }
-
-    func restore() throws {
+        var hidden: Set<String> = []; var pending: Set<String> = []; var skipped: Set<String> = [] }
+    /// Stage and write newly owned switches. A failure rolls back this batch and preserves the earlier recovery journal.
+    func extend(owners: Set<String>, excluded: Set<String> = [], applicationIdentity: (String) -> String? = { _ in nil }) throws -> ExtendOutcome {
+        let records = try readRecords(), originals = try storage.journal(); let mapping = records.resolve(owners, excluded: excluded, applicationIdentity: applicationIdentity)
+        // Only missing records are retryable. Protected groups stay visible.
+        let skipped = owners.intersection(mapping.conflicts); let states = records.states
+        // Owners already in the journal were folded by an earlier batch; writing them again would only repeat identical native values.
+        let added = mapping.controls.subtracting(originals.keys); let desired = Dictionary(uniqueKeysWithValues: added.filter { states[$0] == true }.map { ($0, false) })
+        guard !desired.isEmpty else { return ExtendOutcome(pending: mapping.unmapped, skipped: skipped) }
+        try stageJournal(originals.merging(desired.mapValues { _ in true }) { original, _ in original })
+        do { try writeChanges(desired, to: records); try verifyChanges(desired, failure: .confirmation) } catch { let failure = error
+            do { let undo = desired.mapValues { _ in true }; try writeChanges(undo, to: readRecords())
+                try verifyChanges(undo, failure: .rollback); try storage.saveJournal(originals) } catch { throw MenuBarVisibilityError.rollback }
+            throw failure }
+        return ExtendOutcome(hidden: Set(desired.keys), pending: mapping.unmapped, skipped: skipped) }
+    func restore() throws { try restore(owners: nil) }
+    func restore(owners: Set<String>?, applicationIdentity: (String) -> String? = { _ in nil }) throws { guard owners?.isEmpty != true else { return }
         let originals = try storage.journal()
         guard !originals.isEmpty else { return } // OFF needs no permission if nothing was hidden.
-        let records = try MenuBarVisibilityRecords(data: storage.read())
-        let changes = originals.filter { records.states[$0.key] != $0.value }
-        if !changes.isEmpty { try storage.write(records.changing(changes)) }
-        let actual = try MenuBarVisibilityRecords(data: storage.read()).states
-        guard originals.allSatisfy({ actual[$0.key] == $0.value }) else { throw MenuBarVisibilityError.rollback }
-        try storage.saveJournal([:])
-    }
+        let records = try readRecords(); let targets = owners.map { records.resolve($0, applicationIdentity: applicationIdentity).controls.union($0) }
+            ?? Set(originals.keys); let selected = originals.filter { targets.contains($0.key) }
+        guard !selected.isEmpty else { return }; try writeChanges(selected, to: records)
+        try verifyChanges(selected, failure: .rollback); try storage.saveJournal(originals.filter { !targets.contains($0.key) }) }
 }
-
 final class NativeMenuBarVisibilityStorage: MenuBarVisibilityStorage {
-    // Production must use an explicit container/domain. Absolute preference
-    // paths can fall back to a local cache after the daemon rejects them and
-    // falsely read back our write without changing the actual menu bar.
-    // Other transports remain explicit diagnostic/reproduction options only.
+    // Production addresses the explicit container and domain. A denied absolute-path write can appear successful in the local cache.
     enum Transport { case command, direct, container, suiteRefresh }
     static let configuration = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
         "Library/Group Containers/group.com.apple.controlcenter/Library/Preferences/group.com.apple.controlcenter.plist")
-    private let configurationURL: URL
-    private let folder: URL
-    private let transport: Transport
-    init(configuration: URL = NativeMenuBarVisibilityStorage.configuration, folder: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Hasp/MenuBar"), transport: Transport = .container) {
+    private let configurationURL: URL; private let folder: URL; private let transport: Transport
+    init(configuration: URL = NativeMenuBarVisibilityStorage.configuration,
+         folder: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Hasp/MenuBar"),
+         transport: Transport = .container) {
         precondition(transport != .container || configuration == Self.configuration, "An isolated test domain must select a non-container transport")
-        configurationURL = configuration
-        self.folder = folder
-        self.transport = transport
-    }
+        configurationURL = configuration; self.folder = folder; self.transport = transport }
     private var journalURL: URL { folder.appendingPathComponent("visibility-restore-v1.json") }
-
     func read() throws -> Data {
-        // A preferences export can silently produce an empty domain on access
-        // denial. Establish real file access first; never import an empty one.
-        do { _ = try Data(contentsOf: configurationURL) }
-        catch { throw MenuBarVisibilityError.access }
-        if transport == .direct || transport == .suiteRefresh {
-            let domain = configurationURL.deletingPathExtension().path as CFString
+        // Prove file access before exporting. A denied export can silently return an empty domain.
+        do { _ = try Data(contentsOf: configurationURL) } catch { throw MenuBarVisibilityError.access }
+        if transport == .direct || transport == .suiteRefresh { let domain = configurationURL.deletingPathExtension().path as CFString
             guard CFPreferencesSynchronize(domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost),
                   let records = CFPreferencesCopyValue("trackedApplications" as CFString, domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost) as? Data else {
-                throw MenuBarVisibilityError.command
-            }
-            _ = try MenuBarVisibilityRecords(data: records)
-            return records
-        }
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let export = folder.appendingPathComponent("read-\(UUID().uuidString).plist")
+                throw MenuBarVisibilityError.command }; _ = try MenuBarVisibilityRecords(data: records); return records }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true); let export = folder.appendingPathComponent("read-\(UUID().uuidString).plist")
         defer { try? FileManager.default.removeItem(at: export) }
-        let arguments = transport == .container
-            ? ["-container", "group.com.apple.controlcenter", "export", "group.com.apple.controlcenter", export.path]
-            : ["export", configurationURL.deletingPathExtension().path, export.path]
-        try command(arguments)
+        try transfer("export", file: export)
         guard let outer = try PropertyListSerialization.propertyList(from: Data(contentsOf: export), format: nil) as? [String: Any],
               let records = outer["trackedApplications"] as? Data else { throw MenuBarVisibilityError.format }
-        _ = try MenuBarVisibilityRecords(data: records)
-        return records
-    }
-
-    func write(_ records: Data) throws {
-        _ = try MenuBarVisibilityRecords(data: records)
+        _ = try MenuBarVisibilityRecords(data: records); return records }
+    func write(_ records: Data) throws { _ = try MenuBarVisibilityRecords(data: records)
         guard records.count <= 48 * 1024 else { throw MenuBarVisibilityError.format }
-        if transport == .direct || transport == .suiteRefresh {
-            let domain = configurationURL.deletingPathExtension().path as CFString
+        if transport == .direct || transport == .suiteRefresh { let domain = configurationURL.deletingPathExtension().path as CFString
             CFPreferencesSetValue("trackedApplications" as CFString, records as CFData, domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
             guard CFPreferencesSynchronize(domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost) else { throw MenuBarVisibilityError.command }
-            if transport == .suiteRefresh { _ = CFPreferencesAppSynchronize("group.com.apple.controlcenter" as CFString) }
-            return
-        }
-        // A one-key import takes defaults' batch refresh path, which is used by
-        // the native visibility transport. Import merges the supplied keys;
-        // never re-import a stale snapshot of the entire system domain.
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let update = folder.appendingPathComponent("update-\(UUID().uuidString).plist")
+            if transport == .suiteRefresh { _ = CFPreferencesAppSynchronize("group.com.apple.controlcenter" as CFString) }; return }
+        // A one-key import uses defaults’ native batch refresh and leaves unrelated preference keys alone.
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true); let update = folder.appendingPathComponent("update-\(UUID().uuidString).plist")
         defer { try? FileManager.default.removeItem(at: update) }
         try PropertyListSerialization.data(fromPropertyList: ["trackedApplications": records], format: .binary, options: 0)
-            .write(to: update, options: .atomic)
-        let arguments = transport == .container
-            ? ["-container", "group.com.apple.controlcenter", "import", "group.com.apple.controlcenter", update.path]
-            : ["import", configurationURL.deletingPathExtension().path, update.path]
-        try command(arguments)
-    }
-
-    private func command(_ arguments: [String]) throws {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/defaults")
-        process.arguments = arguments
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        let finished = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in finished.signal() }
-        try process.run()
-        if finished.wait(timeout: .now() + 3) == .timedOut {
-            process.terminate()
+            .write(to: update, options: .atomic); try transfer("import", file: update) }
+    private func transfer(_ operation: String, file: URL) throws { let group = "group.com.apple.controlcenter"
+        try command(transport == .container ? ["-container", group, operation, group, file.path]
+                    : [operation, configurationURL.deletingPathExtension().path, file.path]) }
+    private func command(_ arguments: [String]) throws { let process = Process(); process.executableURL = URL(fileURLWithPath: "/usr/bin/defaults")
+        process.arguments = arguments; process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice
+        let finished = DispatchSemaphore(value: 0); process.terminationHandler = { _ in finished.signal() }; try process.run()
+        if finished.wait(timeout: .now() + 3) == .timedOut { process.terminate()
             if finished.wait(timeout: .now() + 1) == .timedOut { kill(process.processIdentifier, SIGKILL); process.waitUntilExit() }
-            throw MenuBarVisibilityError.command
-        }
-        guard process.terminationStatus == 0 else { throw MenuBarVisibilityError.command }
-    }
-
-    func journal() throws -> [String: Bool] {
-        guard FileManager.default.fileExists(atPath: journalURL.path) else { return [:] }
+            throw MenuBarVisibilityError.command }
+        guard process.terminationStatus == 0 else { throw MenuBarVisibilityError.command } }
+    func journal() throws -> [String: Bool] { guard FileManager.default.fileExists(atPath: journalURL.path) else { return [:] }
         let result = try JSONDecoder().decode([String: Bool].self, from: Data(contentsOf: journalURL))
-        guard result.allSatisfy({ MenuBarVisibilityTransaction.mayHide($0.key) && $0.value }) else { throw MenuBarVisibilityError.format }
-        return result
-    }
-    func saveJournal(_ originals: [String: Bool]) throws {
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        try JSONEncoder().encode(originals).write(to: journalURL, options: .atomic)
-    }
-    func saveAttempt(_ report: [String: Any]) {
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        guard result.allSatisfy({ MenuBarVisibilityTransaction.mayHide($0.key) && $0.value }) else { throw MenuBarVisibilityError.format }; return result }
+    func saveJournal(_ originals: [String: Bool]) throws { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try JSONEncoder().encode(originals).write(to: journalURL, options: .atomic) }
+    func saveAttempt(_ report: [String: Any]) { try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         guard let data = try? JSONSerialization.data(withJSONObject: report, options: [.sortedKeys]) else { return }
-        try? data.write(to: folder.appendingPathComponent("last-fold-attempt.json"), options: .atomic)
-    }
-    func lastAttempt() -> [String: Any]? {
-        guard let data = try? Data(contentsOf: folder.appendingPathComponent("last-fold-attempt.json")) else { return nil }
-        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-    }
-    func inspectDirectTransport() -> [String: Any] {
-        let path = configurationURL.deletingPathExtension().path as CFString
-        let synchronized = CFPreferencesSynchronize(path, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
-        let direct = CFPreferencesCopyValue("trackedApplications" as CFString, path, kCFPreferencesCurrentUser, kCFPreferencesAnyHost) as? Data
-        let disk = (try? PropertyListSerialization.propertyList(from: Data(contentsOf: configurationURL), format: nil)) as? [String: Any]
-        return ["directPreferencesReadable": direct != nil, "directSynchronizes": synchronized,
-                "avoidsPreferencesDaemon": ProcessInfo.processInfo.environment["__CFPREFERENCES_AVOID_DAEMON"] ?? "unset",
-                "directPreferencesMatchesFile": direct != nil && direct == disk?["trackedApplications"] as? Data,
-                "directRecordCount": direct.flatMap { try? MenuBarVisibilityRecords(data: $0).states.count } ?? -1]
-    }
+        try? data.write(to: folder.appendingPathComponent("last-fold-attempt.json"), options: .atomic) }
+    func lastAttempt() -> [String: Any]? { guard let data = try? Data(contentsOf: folder.appendingPathComponent("last-fold-attempt.json")) else { return nil }
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] }
+}
+// MARK: - SystemMenuVisibility
+protocol SystemMenuPreferenceStorage {
+    func value(_ item: SystemMenuVisibility.Item) -> Any?
+    func write(_ item: SystemMenuVisibility.Item, _ value: Any?) throws
+}
+struct NativeSystemMenuPreferences: SystemMenuPreferenceStorage {
+    func value(_ item: SystemMenuVisibility.Item) -> Any? { CFPreferencesSynchronize(item.domain as CFString, kCFPreferencesCurrentUser,
+                                 item.currentHost ? kCFPreferencesCurrentHost : kCFPreferencesAnyHost)
+        return CFPreferencesCopyValue(item.key as CFString, item.domain as CFString, kCFPreferencesCurrentUser, item.currentHost ? kCFPreferencesCurrentHost : kCFPreferencesAnyHost) }
+    func write(_ item: SystemMenuVisibility.Item, _ value: Any?) throws { let host = item.currentHost ? kCFPreferencesCurrentHost : kCFPreferencesAnyHost
+        CFPreferencesSetValue(item.key as CFString, value as CFPropertyList?, item.domain as CFString, kCFPreferencesCurrentUser, host)
+        guard CFPreferencesSynchronize(item.domain as CFString, kCFPreferencesCurrentUser, host) else { throw MenuBarVisibilityError.command } }
+}
+/// System status items use visibility preferences independent of input sources, search shortcuts, services, and indexes.
+final class SystemMenuVisibility {
+    enum Item: String, Codable, CaseIterable {
+        case input, search
+        var owner: String { self == .input ? "com.apple.TextInputMenuAgent" : "com.apple.campo" }; var owners: Set<String> { self == .input ? [owner] : [owner, "com.apple.Spotlight"] }
+        var domain: String { self == .input ? "com.apple.TextInputMenu" : "com.apple.Spotlight" }; var key: String { self == .input ? "visible" : "MenuItemHidden" }
+        var currentHost: Bool { self == .search }; var hidden: Bool { self == .search } }
+    struct Original: Codable, Equatable {
+        var item: Item; var value: Data? }
+    static func manages(_ owner: String) -> Bool { Item.allCases.contains { $0.owners.contains(owner) } }
+    static func isFoldTarget(_ owner: String) -> Bool { MenuBarVisibilityTransaction.mayHide(owner) || manages(owner) }
+    private let journalURL: URL; private let preferences: any SystemMenuPreferenceStorage
+    init(folder: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Hasp/MenuBar"),
+         preferences: any SystemMenuPreferenceStorage = NativeSystemMenuPreferences()) {
+        journalURL = folder.appendingPathComponent("system-visibility-restore-v1.json"); self.preferences = preferences }
+    private func value(_ item: Item) -> Any? { preferences.value(item) }
+    private func write(_ item: Item, _ value: Any?) throws { try preferences.write(item, value) }
+    func snapshot() throws -> [Original] { try Item.allCases.map { item in Original(item: item, value: try value(item).map {
+                try PropertyListSerialization.data(fromPropertyList: ["value": $0], format: .binary, options: 0) }) } }
+    func journal() throws -> [Original] { guard FileManager.default.fileExists(atPath: journalURL.path) else { return [] }
+        let originals = try JSONDecoder().decode([Original].self, from: Data(contentsOf: journalURL))
+        guard Set(originals.map(\.item)).count == originals.count else { throw MenuBarVisibilityError.format }
+        // Validate every original before any restoration writes.
+        for original in originals { _ = try decoded(original) }; return originals }
+    private func decoded(_ original: Original) throws -> Any? { guard let data = original.value else { return nil }
+        guard let dict = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any], let value = dict["value"] as? NSNumber,
+              CFGetTypeID(value) == CFBooleanGetTypeID() || CFGetTypeID(value) == CFNumberGetTypeID() else { throw MenuBarVisibilityError.format }; return value }
+    struct PreparedFold {
+        let originals: [Original]; let needsSave: Bool }
+    func prepare(owners: Set<String>) throws -> PreparedFold { let previous = try journal(); let existing = Set(previous.map(\.item))
+        let originals = previous + (try snapshot()).filter { !$0.item.owners.isDisjoint(with: owners) && !existing.contains($0.item) }
+        for original in originals { _ = try decoded(original) }; return PreparedFold(originals: originals, needsSave: originals != previous) }
+    func stage(_ plan: PreparedFold) throws { guard plan.needsSave else { return }
+        try FileManager.default.createDirectory(at: journalURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode(plan.originals).write(to: journalURL, options: .atomic) }
+    func commit(_ plan: PreparedFold) throws {
+        for original in plan.originals where (value(original.item) as? NSNumber)?.boolValue != original.item.hidden { try write(original.item, original.item.hidden) } }
+    func verify(_ plan: PreparedFold) throws {
+        guard plan.originals.allSatisfy({ (value($0.item) as? NSNumber)?.boolValue == $0.item.hidden }) else { throw MenuBarVisibilityError.confirmation } }
+    func fold(owners: Set<String>) throws { let plan = try prepare(owners: owners)
+        try stage(plan); try commit(plan); try verify(plan) }
+    func extend(owners: Set<String>) throws { let previous = Set((try journal()).map(\.item))
+        let plan = try prepare(owners: owners); let added = Set(plan.originals.map(\.item)).subtracting(previous)
+        guard !added.isEmpty else { return }; try stage(plan)
+        do { try commit(plan); try verify(plan) } catch { try? restore(items: added); throw error } }
+    func restore(items: Set<Item>) throws { guard !items.isEmpty else { return }
+        let originals = try journal(); let targets = originals.filter { items.contains($0.item) }
+        guard !targets.isEmpty else { return }
+        for original in targets { try write(original.item, decoded(original)) }
+        for original in targets { let expected = try decoded(original) as? NSNumber; let actual = value(original.item) as? NSNumber
+            guard actual == expected else { throw MenuBarVisibilityError.rollback } }; let remaining = originals.filter { !items.contains($0.item) }
+        if remaining.isEmpty { try FileManager.default.removeItem(at: journalURL) } else { try JSONEncoder().encode(remaining).write(to: journalURL, options: .atomic) } }
+    func restore() throws { try restore(items: Set(Item.allCases)) }
+}
+// MARK: - ModernMenuBarFold
+/// Resolve helper aliases through enclosing bundles. Similar bundle identifiers can belong to unrelated apps.
+private final class MenuBarOwnerApplications {
+    private var resolved: [String: String] = [:]; private var checked = Set<String>()
+    func identity(_ identifier: String) -> String? { guard checked.insert(identifier).inserted else { return resolved[identifier] }
+        let running = NSRunningApplication.runningApplications(withBundleIdentifier: identifier).compactMap(\.bundleURL)
+        let urls = running.isEmpty ? [NSWorkspace.shared.urlForApplication(withBundleIdentifier: identifier)].compactMap { $0 } : running
+        let roots = Set(urls.compactMap { url -> String? in guard Bundle(url: url)?.bundleIdentifier == identifier else { return nil }
+            var ancestor = url.resolvingSymlinksInPath().standardizedFileURL; var root: URL?
+            while ancestor.path != "/" { if ancestor.pathExtension == "app", Bundle(url: ancestor)?.bundleIdentifier != nil { root = ancestor }
+                ancestor.deleteLastPathComponent() }; return root?.path })
+        guard roots.count == 1, let root = roots.first else { return nil }; resolved[identifier] = root; return root }
+}
+struct MenuBarLayoutFailure: ExpressibleByStringLiteral {
+    var message: String; var stillFolded: Bool = false; var opensPermissions: Bool = false
+    init(_ message: String, stillFolded: Bool = false, opensPermissions: Bool = false) { self.message = message
+        self.stillFolded = stillFolded; self.opensPermissions = opensPermissions }
+    init(stringLiteral value: String) { message = value }
+}
+/// One serial worker processes fold, restore, and verification in request order. The model generation-checks callbacks.
+final class ModernMenuBarFold: @unchecked Sendable {
+    static let shared = ModernMenuBarFold(); private static let log = Logger(subsystem: "app.hasp.menu", category: "NativeFold")
+    private let queue = DispatchQueue(label: "app.hasp.native-menu-visibility", qos: .userInitiated)
+    private let storage = NativeMenuBarVisibilityStorage(); private let cachedIcons = Mutex<[MenuBarIcon]>([])
+    func completeIcons(_ live: [MenuBarIcon]) -> [MenuBarIcon] { let cached = cachedIcons.withLock { $0 }; let liveIDs = Set(live.map(\.id))
+        return (live + cached.filter { !liveIDs.contains($0.id) && $0.target.map { NSRunningApplication(processIdentifier: $0.pid)?.isTerminated == false } == true
+        }).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending } }
+    private func cache(_ candidates: [MenuBarIcon]) { cachedIcons.withLock { icons in var known = Set(icons.map(\.id)); icons += candidates.filter { known.insert($0.id).inserted } } }
+    @MainActor func apply(_ folded: Bool, icons: [MenuBarIcon], pinnedKeys: Set<String> = [],
+                          completion: @escaping @MainActor @Sendable (MenuBarLayoutFailure?) -> Void) {
+        let strips = MenuBarCensus.screenStrips()
+        queue.async { [self] in var failure: MenuBarLayoutFailure?
+            var attempt: [String: Any] = ["at": Date().timeIntervalSince1970, "transport": "single-key-import"]; var samples = [[String: Any]]()
+            let transaction = MenuBarVisibilityTransaction(storage: storage); let system = SystemMenuVisibility()
+            func restoreAll() throws { var failed = false
+                do { try transaction.restore() } catch { failed = true }
+                do { try system.restore() } catch { failed = true }; MenuBarPrefs.show()
+                if failed { throw MenuBarVisibilityError.rollback } }
+            do {
+                if folded {
+                    guard MenuBarCensus.isTrusted else { throw MenuBarVisibilityError.unreadableLayout }
+                    let pinnedThirdParty = MenuBarPinKey.thirdPartyOwners(in: pinnedKeys)
+                    let pinnedSystemOwners = MenuBarPinKey.systemVisibilityOwners(in: pinnedKeys); let pinnedModules = MenuBarPinKey.systemModules(in: pinnedKeys)
+                    // The panel snapshot can predate a status item or omit an item rendered on an inactive display.
+                    let rendered = MenuBarCensus.nativeRenderedMenu(strips: strips)
+                    let source = completeIcons(icons.isEmpty ? MenuBarCensus.thirdPartyIcons(renderedPIDs: rendered?.renderedPIDs) : icons)
+                    let candidates = source.filter { $0.target != nil && !$0.id.hasPrefix("system.") }
+                    let allOwners = Set(candidates.compactMap(\.target?.bundleIdentifier)).union(rendered?.owners ?? [])
+                    let owners = allOwners.filter(MenuBarVisibilityTransaction.mayHide).subtracting(pinnedThirdParty)
+                    let systemOwners = allOwners.filter(SystemMenuVisibility.manages).subtracting(pinnedSystemOwners)
+                    attempt["systemOwners"] = systemOwners.sorted(); attempt["pinnedKeys"] = pinnedKeys.sorted()
+                    cache(candidates); let started = DispatchTime.now().uptimeNanoseconds
+                    func elapsed() -> Double { Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000 }
+                    let applications = MenuBarOwnerApplications()
+                    let appPlan = try transaction.prepare(owners: Set(owners), excluded: pinnedThirdParty, applicationIdentity: applications.identity)
+                    let expected = appPlan.targetOwners.union(systemOwners); attempt["targetCount"] = expected.count
+                    attempt["targetOwners"] = expected.sorted(); attempt["skippedOwners"] = appPlan.skippedOwners.sorted()
+                    let systemPlan = try system.prepare(owners: Set(systemOwners)); let modulePlan = try MenuBarPrefs.prepareHide(excluding: pinnedModules)
+                    attempt["prepareMs"] = elapsed(); let submitStart = elapsed()
+                    try MenuBarFoldBatch.run([
+                        .init(stage: { try transaction.stage(appPlan) },
+                              commit: { try transaction.commit(appPlan); attempt["appsSubmittedMs"] = elapsed() },
+                              verify: { try transaction.verify(appPlan) }),
+                        .init(stage: { try system.stage(systemPlan) },
+                              commit: { try system.commit(systemPlan); attempt["inputSearchSubmittedMs"] = elapsed() },
+                              verify: { try system.verify(systemPlan) }),
+                        .init(stage: {}, commit: { MenuBarPrefs.commitHide(modulePlan); attempt["modulesSubmittedMs"] = elapsed() }, verify: {})
+                    ]) { let submitted = attempt["modulesSubmittedMs"] as? Double ?? elapsed()
+                        attempt["submitMs"] = submitted - submitStart; attempt["readbackMs"] = elapsed() - submitted
+                        let verifyStart = elapsed(); let deadline = Date().addingTimeInterval(3); var hidden: Bool?
+                        repeat {
+                            if let visible = MenuBarCensus.nativeRenderedOwners(strips: strips) {
+                                let remaining = expected.intersection(visible)
+                                hidden = remaining.isEmpty; samples.append(["readable": true, "remainingOwners": remaining.sorted(), "elapsedMs": elapsed()])
+                                if hidden == true { break } } else { hidden = nil; samples.append(["readable": false, "elapsedMs": elapsed()]) }
+                            let waiting = elapsed() - verifyStart; Thread.sleep(forTimeInterval: waiting < 100 ? 0.005 : waiting < 400 ? 0.01 : 0.02)
+                        } while Date() < deadline; attempt["visualConfirmationMs"] = elapsed() - verifyStart
+                        guard hidden == true else { throw hidden == nil ? MenuBarVisibilityError.unreadableLayout : MenuBarVisibilityError.layout } }
+                    attempt["totalMs"] = elapsed()
+                } else { try restoreAll(); cachedIcons.withLock { $0.removeAll() } }
+            } catch {
+                var failureError = error
+                if folded { do { try restoreAll() } catch { failureError = MenuBarVisibilityError.rollback } }
+                Self.log.error("Native menu operation failed: folded=\(folded, privacy: .public) reason=\(failureError.localizedDescription, privacy: .public)")
+                let pending = (try? storage.journal().isEmpty) != true || (try? system.journal().isEmpty) != true
+                if !pending { cachedIcons.withLock { $0.removeAll() } }
+                let opensPermissions = (failureError as? MenuBarVisibilityError)?.opensPermissions == true
+                failure = MenuBarLayoutFailure(failureError.localizedDescription, stillFolded: pending, opensPermissions: opensPermissions) }
+            if folded { attempt["samples"] = samples; attempt["succeeded"] = failure == nil
+                if let failure { attempt["failure"] = failure.message; attempt["recoveryPending"] = failure.stillFolded }
+                storage.saveAttempt(attempt) }
+            DispatchQueue.main.async { completion(failure) } } }
+    /// Fold newly appeared icons on the same serial worker. Failed extensions preserve existing folds. The caller retries pending owners.
+    @MainActor func extend(icons: [MenuBarIcon], pinnedKeys: Set<String> = [], completion: @escaping @MainActor @Sendable (Bool, Set<String>) -> Void) {
+        let strips = MenuBarCensus.screenStrips()
+        queue.async { [self] in
+            do { let transaction = MenuBarVisibilityTransaction(storage: storage)
+                let pinnedThirdParty = MenuBarPinKey.thirdPartyOwners(in: pinnedKeys)
+                let candidates = icons.filter { $0.target != nil && !$0.id.hasPrefix("system.") }; let rendered = MenuBarCensus.nativeRenderedOwners(strips: strips) ?? []
+                let owners = Set(candidates.compactMap(\.target?.bundleIdentifier)).union(rendered).filter(MenuBarVisibilityTransaction.mayHide).subtracting(pinnedThirdParty)
+                guard !owners.isEmpty else { DispatchQueue.main.async { completion(true, []) }
+                    return }
+                let applications = MenuBarOwnerApplications()
+                let outcome = try transaction.extend(owners: owners, excluded: pinnedThirdParty, applicationIdentity: applications.identity)
+                if !outcome.hidden.isEmpty { cache(candidates) }; let skipped = outcome.skipped.sorted().joined(separator: ",")
+                Self.log.info("Extended fold: hidden=\(outcome.hidden.count) pending=\(outcome.pending.count) skipped=\(skipped, privacy: .public)")
+                DispatchQueue.main.async { completion(true, outcome.pending) } } catch {
+                // Keep the existing fold untouched; report failure without reverting anything that was already hidden.
+                Self.log.error("Extending the fold failed: reason=\(error.localizedDescription, privacy: .public)"); DispatchQueue.main.async { completion(false, []) } } } }
+    @MainActor func updatePin(key: String, pinned: Bool, pinnedKeys: Set<String>, completion: @escaping @MainActor @Sendable (Bool) -> Void) {
+        queue.async { [self] in var ok = true
+            do {
+                if let module = MenuBarPinKey.systemModule(from: key) {
+                    if pinned { MenuBarPrefs.restore(module: module) } else if !MenuBarPinKey.systemModules(in: pinnedKeys).contains(module) {
+                        MenuBarPrefs.hide(module: module) }
+                } else if let owner = MenuBarPinKey.ownerBundle(from: key) {
+                    if SystemMenuVisibility.manages(owner) {
+                        let items = Set(SystemMenuVisibility.Item.allCases.filter { $0.owners.contains(owner) }); let system = SystemMenuVisibility()
+                        if pinned { try system.restore(items: items) }
+                        else { try system.extend(owners: MenuBarPinKey.unpinnedSystemOwners(items, pinnedKeys: pinnedKeys)) }
+                    } else if MenuBarVisibilityTransaction.mayHide(owner) {
+                        let transaction = MenuBarVisibilityTransaction(storage: storage); let applications = MenuBarOwnerApplications()
+                        if pinned { try transaction.restore(owners: [owner], applicationIdentity: applications.identity)
+                        } else { let pinnedThirdParty = MenuBarPinKey.thirdPartyOwners(in: pinnedKeys)
+                            _ = try transaction.extend(owners: [owner], excluded: pinnedThirdParty, applicationIdentity: applications.identity) } } } } catch {
+                Self.log.error("Updating pin failed: key=\(key, privacy: .public) pinned=\(pinned, privacy: .public) reason=\(error.localizedDescription, privacy: .public)")
+                ok = false
+            }
+            DispatchQueue.main.async { completion(ok) } } }
+    static func inspectConfiguration(itemOwners: Set<String> = []) -> [String: Any] { let storage = NativeMenuBarVisibilityStorage(); let pending = (try? storage.journal().count) ?? -1
+        do { let records = try MenuBarVisibilityRecords(data: storage.read()); var result: [String: Any] = ["configurationReady": true, "trackedApplicationCount": records.states.count,
+                    "records": records.diagnosticRows, "pendingRestoreCount": pending, "nativeFoldInteractionVerified": false]
+            result["pendingSystemRestoreCount"] = (try? SystemMenuVisibility().journal().count) ?? -1; result["transport"] = "explicit-controlcenter-container"
+            if let attempt = storage.lastAttempt() { result["lastFoldAttempt"] = attempt }; let applications = MenuBarOwnerApplications()
+            let mapping = records.resolve(itemOwners, applicationIdentity: applications.identity); result["controllingOwners"] = mapping.controls.sorted()
+            result["skippedOwners"] = itemOwners.intersection(mapping.conflicts).sorted(); result["unmappedOwners"] = mapping.unmapped.sorted()
+            result["ownerMappingReady"] = mapping.unmapped.isEmpty; return result } catch {
+            return ["configurationReady": false, "reason": error.localizedDescription, "pendingRestoreCount": pending, "nativeFoldInteractionVerified": false] } }
 }

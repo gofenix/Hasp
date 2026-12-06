@@ -30,12 +30,12 @@ import AppKit
         let gate = EventGate()
         var monitor: PanelDismissMonitor? = PanelDismissMonitor(source: gate.source, mouseLocation: { gate.point })
         var closes = 0
-        func start() {
+        func start(handleKey: ((NSEvent) -> PanelKeyHandling)? = nil) {
             monitor!.start(isPanelWindow: { _ in false },
                            containsPanelPoint: { CGRect(x: 50, y: 50, width: 200, height: 300).contains($0) },
                            containsEntryPoint: { CGRect(x: 100, y: 400, width: 40, height: 24).contains($0) },
                            containsMenuPoint: { CGRect(x: 250, y: 100, width: 100, height: 200).contains($0) },
-                           close: { closes += 1 })
+                           handleKey: handleKey, close: { closes += 1 })
         }
         let mouse = NSEvent.mouseEvent(with: .leftMouseDown, location: .zero, modifierFlags: [],
             timestamp: 0, windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
@@ -52,6 +52,10 @@ import AppKit
         precondition(gate.local?(mouse) === mouse && closes == 1, "Outside local clicks close without swallowing the target click")
         gate.global?(mouse)
         precondition(closes == 1, "Duplicate native/global signals close only once")
+
+        start(handleKey: { _ in .passThrough })
+        precondition(gate.local?(escape) === escape && closes == 1,
+                     "IME composition receives Escape without dismissing the panel")
 
         start()
         let menu = NSMenu(), submenu = NSMenu()

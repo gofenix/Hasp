@@ -267,7 +267,10 @@ import SwiftUI
         let eventDriven = AppModel(store: SettingsStore(defaults: defaults), menuServices: MenuBarServices(
             snapshot: { launchedReads += 1; return grown },
             transition: { _, done in done() },
-            extend: { icons, done in launchedExtends.append(icons.map(\.id)); done(true, []) },
+            extend: { icons, done in
+                launchedExtends.append(icons.map(\.id))
+                done(true, launchedExtends.count == 1 ? ["com.example.newcomer"] : [])
+            },
             isTrusted: { true }, requestAccess: { preconditionFailure() }, waitsForLayout: true,
             refreshesAfterTransition: false))
         eventDriven.menuBarIcons = complete
@@ -281,6 +284,9 @@ import SwiftUI
         await wait { !launchedExtends.isEmpty }
         precondition(launchedReads > readsBeforeEvent, "A launch event must trigger the census with the panel closed")
         precondition(launchedExtends == [["newcomer"]], "The event path must extend only the new icon")
+        await wait { launchedExtends.count == 2 }
+        precondition(launchedExtends[1].isEmpty,
+                     "A missing native switch triggers a rendered inventory retry even when AX item IDs are unchanged")
         // Unfolding stops the reconciler: a later event must not scan.
         await wait { !eventDriven.menuBarScanPending }
         try! await Task.sleep(for: .milliseconds(50))
@@ -290,6 +296,32 @@ import SwiftUI
             name: NSWorkspace.didLaunchApplicationNotification, object: nil)
         try! await Task.sleep(for: .milliseconds(700))
         precondition(launchedReads == readsAfterUnfold, "An unfolded bar must not scan on app events")
+
+        // Each callback arrives after its census task has had a chance to
+        // exit. The same missing owner must still share one retry budget.
+        var delayedExtends = 0
+        var delayedReplies = 0
+        let persistent = AppModel(store: SettingsStore(defaults: defaults), menuServices: MenuBarServices(
+            snapshot: { grown },
+            transition: { _, done in done() },
+            extend: { _, done in
+                delayedExtends += 1
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(120))
+                    delayedReplies += 1
+                    done(true, ["com.example.newcomer"])
+                }
+            },
+            isTrusted: { true }, requestAccess: { preconditionFailure() }, waitsForLayout: true,
+            refreshesAfterTransition: false))
+        persistent.menuBarIcons = complete
+        persistent.applyMenuBarLayout = { _, done in done(nil) }
+        persistent.setMenuBarFolded(true)
+        persistent.refreshMenuBarItems(force: true)
+        try! await Task.sleep(for: .seconds(6))
+        precondition(delayedExtends == 4 && delayedReplies == 4 && persistent.menuBarFolded,
+                     "One discovery plus three delayed retries must settle despite a permanently missing record")
+        persistent.setMenuBarFolded(false)
 
         // No event, no scan: a folded bar with no lifecycle observer cannot
         // reach a census by itself, so any read here would be a timer.

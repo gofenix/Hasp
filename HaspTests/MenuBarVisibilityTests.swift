@@ -8,6 +8,7 @@ final class VisibilityFixture: MenuBarVisibilityStorage {
     var saveDenied = false
     var writeFailures = 0
     var ignoreWrite = false
+    var applyThenFailWrite = false
     init(_ data: Data) { self.data = data }
     func read() throws -> Data {
         if readDenied { throw MenuBarVisibilityError.access }
@@ -17,6 +18,11 @@ final class VisibilityFixture: MenuBarVisibilityStorage {
         writes += 1
         if writeFailures > 0 { writeFailures -= 1; throw MenuBarVisibilityError.command }
         if !ignoreWrite { data = records }
+        if applyThenFailWrite {
+            applyThenFailWrite = false
+            ignoreWrite = true
+            throw MenuBarVisibilityError.command
+        }
     }
     func journal() throws -> [String: Bool] { originals }
     func saveJournal(_ value: [String: Bool]) throws {
@@ -127,8 +133,8 @@ final class VisibilityFixture: MenuBarVisibilityStorage {
         let helperEngine = MenuBarVisibilityTransaction(storage: helperFixture)
         let helperOwners = Set(pairs.map { $0.1 }).union(["com.example.hidden.helper"])
         let expectedControls = Set(pairs.flatMap { [$0.0, $0.1] }).union(["com.example.hidden"])
-        let mapped = try MenuBarVisibilityRecords(data: helperFixture.data).controllingOwners(for: helperOwners)
-        precondition(mapped == expectedControls)
+        let mapped = try MenuBarVisibilityRecords(data: helperFixture.data).resolve(helperOwners)
+        precondition(mapped.controls == expectedControls && mapped.unmapped.isEmpty && mapped.conflicts.isEmpty)
         try helperEngine.fold(owners: helperOwners) {
             precondition(pairs.allSatisfy { helperFixture.states[$0.0] == false && helperFixture.states[$0.1] == false })
             precondition(helperFixture.originals.count == 6 && helperFixture.originals["com.example.hidden"] == nil)
@@ -140,12 +146,33 @@ final class VisibilityFixture: MenuBarVisibilityStorage {
         precondition(helperFixture.states["com.example.hidden"] == false && helperFixture.originals.isEmpty)
         let protected = VisibilityFixture(try pack([key("ai.example.launcher"), ["isAllowed": true,
             "menuItemLocations": [key("app.hasp.menu"), key("com.example.helper")]]]))
-        fails({ try MenuBarVisibilityTransaction(storage: protected).fold(owners: ["com.example.helper"], confirm: { true }) }, .sharedOwner)
+        try MenuBarVisibilityTransaction(storage: protected).fold(owners: ["com.example.helper"], confirm: { preconditionFailure("Nothing eligible to confirm") })
         precondition(protected.writes == 0 && protected.originals.isEmpty, "A parent must never hide Hasp indirectly")
+        // A stale or unobserved third-party member does not make its native
+        // shared switch unsafe. Both records can affect the visible item.
+        let staleSibling = VisibilityFixture(try pack([
+            key("com.openai.codex"), ["isAllowed": true, "menuItemLocations": [key("com.openai.codex"), key("app.fulmar.island")]],
+            key("app.fulmar.island"), ["isAllowed": true, "menuItemLocations": [key("app.fulmar.island")]],
+        ]))
+        let staleEngine = MenuBarVisibilityTransaction(storage: staleSibling)
+        let expectedGroup: Set<String> = ["com.openai.codex", "app.fulmar.island"]
+        let sharedPlan = try staleEngine.prepare(owners: ["com.openai.codex"])
+        precondition(sharedPlan.controls == expectedGroup && sharedPlan.skippedOwners.isEmpty,
+                     "The third-party shared switch and its overlapping record must fold together")
+        try staleEngine.fold(owners: ["com.openai.codex"]) {
+            precondition(staleSibling.states.values.allSatisfy { !$0 })
+            return true
+        }
+        try staleEngine.restore()
+        precondition(staleSibling.states.values.allSatisfy { $0 })
+        let staleOutcome = try staleEngine.extend(owners: ["com.openai.codex"])
+        precondition(staleOutcome.hidden == expectedGroup && staleOutcome.pending.isEmpty && staleOutcome.skipped.isEmpty)
+        try staleEngine.restore()
         let shared = VisibilityFixture(try pack([key("com.example.parent"), ["isAllowed": true,
             "menuItemLocations": [key("com.example.a"), key("com.example.b")]]]))
-        fails({ try MenuBarVisibilityTransaction(storage: shared).fold(owners: ["com.example.a"], confirm: { true }) }, .sharedOwner)
-        precondition(shared.writes == 0 && shared.originals.isEmpty, "Do not hide an unrelated sibling")
+        try MenuBarVisibilityTransaction(storage: shared).fold(owners: ["com.example.a"], confirm: { true })
+        precondition(shared.originals == ["com.example.parent": true])
+        try MenuBarVisibilityTransaction(storage: shared).restore()
         try MenuBarVisibilityTransaction(storage: shared).fold(owners: ["com.example.a", "com.example.b"], confirm: { true })
         precondition(shared.originals == ["com.example.parent": true])
         try MenuBarVisibilityTransaction(storage: shared).restore()
@@ -163,7 +190,8 @@ final class VisibilityFixture: MenuBarVisibilityStorage {
         let mixed = VisibilityFixture(try pack(mixedRows))
         let mixedEngine = MenuBarVisibilityTransaction(storage: mixed)
         let onePerApplication: Set<String> = [pairs[0].1, pairs[1].1, pairs[2].0]
-        fails({ _ = try MenuBarVisibilityRecords(data: mixed.data).controllingOwners(for: onePerApplication) }, .sharedOwner)
+        let fromNative = try MenuBarVisibilityRecords(data: mixed.data).resolve(onePerApplication)
+        precondition(fromNative.conflicts.isEmpty && fromNative.controls == Set(pairs.flatMap { [$0.0, $0.1] }))
         try mixedEngine.fold(owners: onePerApplication, applicationIdentity: { applications[$0] }) {
             precondition(pairs.allSatisfy { mixed.states[$0.0] == false && mixed.states[$0.1] == false })
             precondition(mixed.states["app.hasp.menu"] == true && mixed.states["com.example.unrelated"] == true)
@@ -174,14 +202,13 @@ final class VisibilityFixture: MenuBarVisibilityStorage {
         precondition(mixed.states.values.allSatisfy { $0 } && mixed.originals.isEmpty)
         let preserved = try PropertyListSerialization.propertyList(from: mixed.data, format: nil) as! [Any]
         precondition((preserved[1] as! [String: Any])["extra"] as? String == "keep")
-        // A matching prefix does not establish containment. Real cross-app
-        // sharing must still fail without writes, even when aliases resolve.
+        // Native membership is sufficient even if the bundles are unrelated.
         let independent: [String: String] = ["com.example.parent": "/Applications/A.app", "com.example.a": "/Applications/A.app",
                                             "com.example.b": "/Applications/B.app"]
-        let sharedWrites = shared.writes
-        fails({ try MenuBarVisibilityTransaction(storage: shared).fold(owners: ["com.example.a"], applicationIdentity: { independent[$0] }, confirm: { true }) }, .sharedOwner)
-        precondition(shared.writes == sharedWrites && shared.originals.isEmpty)
-        fails({ try MenuBarVisibilityTransaction(storage: protected).fold(owners: ["com.example.helper"], applicationIdentity: { _ in "/Applications/Launcher.app" }, confirm: { true }) }, .sharedOwner)
+        try MenuBarVisibilityTransaction(storage: shared).fold(owners: ["com.example.a"], applicationIdentity: { independent[$0] }, confirm: { true })
+        precondition(shared.originals == ["com.example.parent": true])
+        try MenuBarVisibilityTransaction(storage: shared).restore()
+        try MenuBarVisibilityTransaction(storage: protected).fold(owners: ["com.example.helper"], applicationIdentity: { _ in "/Applications/Launcher.app" }, confirm: { preconditionFailure() })
         precondition(protected.writes == 0 && protected.originals.isEmpty)
         let inconsistent = VisibilityFixture(try pack([key("com.example.a"), ["isAllowed": false]]))
         fails({ try MenuBarVisibilityTransaction(storage: inconsistent).fold(owners: ["com.example.a"], confirm: { false }) }, .layout)
@@ -217,8 +244,8 @@ final class VisibilityFixture: MenuBarVisibilityStorage {
         try MenuBarVisibilityTransaction(storage: growing).restore()
         precondition(growing.states["com.example.one"] == true && growing.states["com.example.two"] == true)
         precondition(growing.states["app.hasp.menu"] == true && growing.originals.isEmpty)
-        // A shared record stays a hard failure: retrying cannot split it, and
-        // the existing fold must survive untouched.
+        // One shared record must not block independent new owners, and the
+        // original fold must survive untouched.
         let extensionTarget = VisibilityFixture(try pack([key("com.example.a"), ["isAllowed": true]]))
         let extensionEngine = MenuBarVisibilityTransaction(storage: extensionTarget)
         try extensionEngine.fold(owners: ["com.example.a"], confirm: { true })
@@ -226,11 +253,37 @@ final class VisibilityFixture: MenuBarVisibilityStorage {
         extensionTarget.data = try pack([key("com.example.a"), ["isAllowed": false],
                                          key("com.example.parent"), ["isAllowed": true,
                                              "menuItemLocations": [key("com.example.a"), key("com.example.b")]],
-                                         key("com.example.b"), ["isAllowed": true]])
+                                         key("com.example.b"), ["isAllowed": true],
+                                         key("com.example.safe"), ["isAllowed": true]])
         let sharedBefore = extensionTarget.writes
-        fails({ _ = try extensionEngine.extend(owners: ["com.example.b"]) }, .sharedOwner)
-        precondition(extensionTarget.writes == sharedBefore && extensionTarget.states["com.example.a"] == false,
-                     "A rejected extend must not write or undo the existing fold")
+        outcome = try extensionEngine.extend(owners: ["com.example.b", "com.example.safe", "com.example.late"])
+        precondition(outcome.hidden == ["com.example.parent", "com.example.b", "com.example.safe"]
+                     && outcome.pending == ["com.example.late"] && outcome.skipped.isEmpty)
+        precondition(extensionTarget.writes == sharedBefore + 1 && extensionTarget.states["com.example.a"] == false)
+        precondition(extensionTarget.states["com.example.parent"] == false && extensionTarget.states["com.example.b"] == false)
+        precondition(extensionTarget.originals.count == 4)
+        try extensionEngine.restore()
+        precondition(extensionTarget.states.values.allSatisfy { $0 } && extensionTarget.originals.isEmpty)
+        // Initial fold follows every switch that can render the shared group.
+        let partial = try extensionEngine.prepare(owners: ["com.example.b", "com.example.safe"])
+        precondition(partial.targetOwners == ["com.example.b", "com.example.safe"] && partial.skippedOwners.isEmpty)
+        try extensionEngine.fold(owners: ["com.example.b", "com.example.safe"]) {
+            precondition(extensionTarget.states.values.allSatisfy { !$0 })
+            return true
+        }
+        precondition(extensionTarget.originals.count == 4)
+        try extensionEngine.restore()
+        precondition(extensionTarget.states.values.allSatisfy { $0 } && extensionTarget.originals.isEmpty)
+        // The first row overlaps a later row whose owner is connected to
+        // Hasp. Neither row may change, regardless of their order.
+        let overlapping = try MenuBarVisibilityRecords(data: pack([
+            key("com.example.link"), ["isAllowed": true, "menuItemLocations": [key("com.example.c"), key("com.example.d")]],
+            key("com.example.d"), ["isAllowed": true, "menuItemLocations": [key("com.example.d"), key("com.example.b")]],
+            key("com.example.protected"), ["isAllowed": true, "menuItemLocations": [key("com.example.b"), key("app.hasp.menu")]],
+            key("com.example.safe"), ["isAllowed": true],
+        ])).resolve(["com.example.b", "com.example.c", "com.example.d", "com.example.safe"])
+        precondition(overlapping.controls == ["com.example.safe"] && overlapping.matched == ["com.example.safe"])
+        precondition(overlapping.conflicts == ["com.example.b", "com.example.c", "com.example.d"] && overlapping.unmapped.isEmpty)
         // A failing write during extend rolls back only the new owner.
         let failingRows: [Any] = [key("com.example.kept"), ["isAllowed": true],
                                   key("com.example.added"), ["isAllowed": true]]
@@ -243,6 +296,15 @@ final class VisibilityFixture: MenuBarVisibilityStorage {
         precondition(failing.states["com.example.kept"] == false, "An extend failure must not restore the earlier fold")
         precondition(failing.states["com.example.added"] == true)
         precondition(failing.originals == keptJournal, "The recovery journal must return to the earlier fold")
+        // A successful write return alone does not prove rollback.
+        failing.applyThenFailWrite = true
+        fails({ _ = try failingEngine.extend(owners: ["com.example.added"]) }, .rollback)
+        precondition(failing.states["com.example.added"] == false)
+        precondition(failing.originals == ["com.example.kept": true, "com.example.added": true],
+                     "Keep both recovery records when an acknowledged undo fails readback")
+        failing.ignoreWrite = false
+        try failingEngine.restore()
+        precondition(failing.states.values.allSatisfy { $0 } && failing.originals.isEmpty)
         precondition(try! MenuBarVisibilityRecords(data: failing.data).resolve(["com.example.added"]).matched == ["com.example.added"],
                      "A failed write must leave the native record readable for the retry")
         failing.writeFailures = 0
@@ -284,8 +346,7 @@ final class VisibilityFixture: MenuBarVisibilityStorage {
         precondition(MenuBarVisibilityError.access.opensPermissions
                      && MenuBarVisibilityError.unreadableLayout.opensPermissions
                      && MenuBarVisibilityError.rollback.opensPermissions)
-        precondition(!MenuBarVisibilityError.sharedOwner.opensPermissions
-                     && !MenuBarVisibilityError.unmappedOwner.opensPermissions
+        precondition(!MenuBarVisibilityError.unmappedOwner.opensPermissions
                      && !MenuBarVisibilityError.layout.opensPermissions)
         print("PASS: isolated defaults import/readback preserves unrelated keys; helper-to-parent and duplicate ownership; protected/shared groups; unknown owners; codec, user choices, recovery and failure rollback")
     }

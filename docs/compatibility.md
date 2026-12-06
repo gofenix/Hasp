@@ -32,12 +32,15 @@ For example, Lark's helper, Defender's tray and Doubao's browser appear under
 their enclosing application's `menuItemLocations`. Resolve these relationships
 before writing; do not append an ineffective helper switch. Multiple records
 referencing an item are resolved together, including duplicates left by earlier
-versions. Unknown relationships or groups shared with Hasp, system items or
-unrequested siblings fail before a journal or native setting is changed.
+versions. Initial and incremental folds follow shared third-party switches as a
+group, even when some members are absent from the current menu-bar scan. Groups
+linked to Hasp, system items or unrecognized locations are left untouched.
+Independent groups still fold. A missing native record blocks initial preflight
+or stays pending for an incremental retry.
 
 - Hide only the requested third-party owners. Hasp and Apple system applications
   are excluded from this operation; existing system-module handling is separate.
-  `SystemMenuVisibility.swift` handles two explicitly identified exceptions on
+  `SystemMenuVisibility` handles two explicitly identified exceptions on
   macOS 27: TextInputMenuAgent's input-menu icon (which displays the current
   input source, e.g. Doubao) and Campo/Spotlight's search icon. These are absent
   from `trackedApplications`; they use the input menu's `visible` preference
@@ -48,6 +51,9 @@ unrequested siblings fail before a journal or native setting is changed.
   normal quit and failed folds restore both journals. Repeated folds do not
   rewrite unchanged system settings. Actual native AX verification includes
   these two icons before the switch reports success.
+- Now Playing and Display can be visible while active even if their per-host
+  preference keys are absent. On macOS 27 the module fold temporarily hides
+  them and deletes those overrides when unfolding, preserving the system default.
 - Change only `trackedApplications`, preserving unrelated preference keys and
   opaque record metadata. Fresh records are read on restoration, so unrelated
   edits made while folded survive.

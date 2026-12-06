@@ -1,261 +1,155 @@
 import AppKit
 import ApplicationServices
+import Foundation
 import OSLog
-
 private struct MenuPresentationSnapshot {
-    var visibility: NativeMenuVisibility
-    var windows: [CGWindowID: CGRect]
-    var windowServerAvailable: Bool
-    var targetFrame: CGRect?
-    var targetTerminated: Bool
-}
-
-/// All remote AX/window queries run on a worker. Electron tray elements can
-/// live in a helper while their native menus belong to the main application.
-/// Immutable native handles; each session serializes scan/press operations.
+    var visibility: NativeMenuVisibility, windows: [CGWindowID: CGRect]?, targetFrame: CGRect?, targetTerminated: Bool }
+// Electron tray items and menus can belong to different processes in the same app bundle.
 private final class MenuPresentationProbe: @unchecked Sendable {
-    let target: MenuBarTarget
-    let applications: [AXUIElement]
-    let pids: Set<pid_t>
-
+    let target: MenuBarTarget, applications: [pid_t: AXUIElement]
     init(target: MenuBarTarget) {
         self.target = target
         let owner = NSRunningApplication(processIdentifier: target.pid).flatMap(MenuBarCensus.ownerApplicationURL)
-        var family = Set<pid_t>([target.pid])
-        if let owner {
-            for app in NSWorkspace.shared.runningApplications where MenuBarCensus.ownerApplicationURL(app) == owner {
-                family.insert(app.processIdentifier)
-            }
-        }
-        pids = family
-        applications = family.map { pid in
-            let root = AXUIElementCreateApplication(pid)
-            AXUIElementSetMessagingTimeout(root, 0.1)
-            return root
-        }
+        let related = owner.map { url in NSWorkspace.shared.runningApplications.filter { MenuBarCensus.ownerApplicationURL($0) == url } } ?? []
+        applications = Dictionary(uniqueKeysWithValues: Set(related.map(\.processIdentifier)).union([target.pid]).map { pid in
+            let root = AXUIElementCreateApplication(pid); AXUIElementSetMessagingTimeout(root, 0.1); return (pid, root) })
     }
-
     func windows() -> [CGWindowID: CGRect]? {
         guard let list = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] else { return nil }
-        var result: [CGWindowID: CGRect] = [:]
-        for info in list {
-            guard let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value, pids.contains(pid),
-                  let number = info[kCGWindowNumber as String] as? NSNumber,
-                  let bounds = info[kCGWindowBounds as String] as? NSDictionary,
-                  let rect = CGRect(dictionaryRepresentation: bounds), rect.height > 35 else { continue }
-            result[number.uint32Value] = rect
-        }
-        return result
+        return list.reduce(into: [:]) { result, info in
+            guard let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value, applications[pid] != nil,
+                  let number = info[kCGWindowNumber as String] as? NSNumber, let bounds = info[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: bounds), rect.height > 35 else { return }
+            result[number.uint32Value] = rect }
     }
-
     func scan(baseline: Set<CGWindowID>) -> MenuPresentationSnapshot {
-        let current = windows()
-        let popups = current?.filter { !baseline.contains($0.key) } ?? [:]
-        var visibility: NativeMenuVisibility = current == nil ? .unknown : .absent
-        if !popups.isEmpty {
-            visibility = .visible
-        } else {
-            for application in applications {
-                var budget = 32
-                switch hasMenu(application, depth: 0, budget: &budget) {
-                case true?: visibility = .visible
-                case nil: if visibility != .visible { visibility = .unknown }
-                default: break
-                }
-            }
-        }
-        var frame: CGRect?
-        if let value = MenuBarCensus.attribute(target.element, "AXFrame"), CFGetTypeID(value) == AXValueGetTypeID() {
-            var rect = CGRect.zero
-            if AXValueGetValue(unsafeDowncast(value, to: AXValue.self), .cgRect, &rect) { frame = rect }
-        }
-        return MenuPresentationSnapshot(visibility: visibility, windows: popups, windowServerAvailable: current != nil,
-            targetFrame: frame, targetTerminated: NSRunningApplication(processIdentifier: target.pid)?.isTerminated != false)
-    }
-
+        let popups = windows()?.filter { !baseline.contains($0.key) }; var visibility: NativeMenuVisibility = popups.map { $0.isEmpty ? .absent : .visible } ?? .unknown
+        for application in applications.values where visibility != .visible {
+            var budget = 32
+            switch hasMenu(application, depth: 0, budget: &budget) {
+            case true?: visibility = .visible
+            case nil: visibility = .unknown
+            case false?: break } }
+        return MenuPresentationSnapshot(visibility: visibility, windows: popups, targetFrame: MenuBarCensus.axRect(target.element),
+            targetTerminated: NSRunningApplication(processIdentifier: target.pid)?.isTerminated != false) }
     private func hasMenu(_ element: AXUIElement, depth: Int, budget: inout Int) -> Bool? {
-        guard depth < 3, budget > 0 else { return nil }
-        budget -= 1
+        guard depth < 3, budget > 0 else { return nil }; budget -= 1
         guard let role = MenuBarCensus.attribute(element, kAXRoleAttribute) as? String else { return nil }
-        if role == kAXMenuBarRole { return false }
-        if role == kAXMenuRole { return true }
-        var raw: CFTypeRef?
-        let error = AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &raw)
+        if role == kAXMenuBarRole { return false }; if role == kAXMenuRole { return true }
+        var raw: CFTypeRef?; let error = AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &raw)
         if error == .attributeUnsupported { return false }
         guard error == .success, let children = raw as? [AXUIElement] else { return nil }
         var unknown = false
         for child in children {
-            if budget <= 0 { return nil }
+            guard budget > 0 else { return nil }
             switch hasMenu(child, depth: depth + 1, budget: &budget) {
             case true?: return true
             case nil: unknown = true
-            default: break
-            }
-        }
-        return unknown ? nil : false
-    }
-}
+            case false?: break } }
+        return unknown ? nil : false } }
 
-@MainActor
-final class MenuBarInteraction {
-    private let probe: MenuPresentationProbe
-    private var observers: [AXObserver] = []
-    private var timer: Timer?
-    private var monitors: [Any] = []
-    private var state = NativeMenuSessionState()
-    private var baselineWindows = Set<CGWindowID>()
-    private var lastSnapshot: MenuPresentationSnapshot?
-    private var probePending = false
-    private var didObservePopupWindow = false
-    private var outsideInteraction = false
-    private var active = false
-    private let onFinish: (String?) -> Void
+@MainActor final class MenuBarInteraction {
+    private let probe: MenuPresentationProbe, onFinish: (String?) -> Void
+    private var observers: [AXObserver] = [], timer: Timer?, monitors: [Any] = []
+    private var state = NativeMenuSessionState(), baselineWindows = Set<CGWindowID>(), lastSnapshot: MenuPresentationSnapshot?
+    private var probePending = false, didObservePopupWindow = false, outsideInteraction = false, active = false
     private let logger = Logger(subsystem: "app.hasp.menu", category: "NativeMenu")
-
     init(target: MenuBarTarget, onFinish: @escaping (String?) -> Void) {
-        probe = MenuPresentationProbe(target: target)
-        self.onFinish = onFinish
-    }
-
+        probe = MenuPresentationProbe(target: target); self.onFinish = onFinish }
     func start() {
-        active = true
-        let probe = self.probe
+        active = true; let probe = self.probe
         Task.detached { [weak self] in
             guard let self else { return }
-            let context = Unmanaged.passUnretained(self).toOpaque()
-            let baseline = Set((probe.windows() ?? [:]).keys)
+            let context = Unmanaged.passUnretained(self).toOpaque(), baseline = Set((probe.windows() ?? [:]).keys)
             let observers = Self.makeObservers(probe: probe, context: context)
-            await self.prepared(observers: observers, baseline: baseline)
-        }
-    }
-
+            await self.prepared(observers: observers, baseline: baseline) } }
     private func prepared(observers: sending [AXObserver], baseline: Set<CGWindowID>) {
         guard active else { return }
-        self.observers = observers
-        baselineWindows = baseline
-        for observer in observers {
-            CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
-        }
+        self.observers = observers; baselineWindows = baseline
+        for observer in observers { CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes) }
         installMonitors()
-        timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.requestProbe() }
-        }
-        if let timer { RunLoop.main.add(timer, forMode: .common) }
-        logger.info("Native handoff ready; family PIDs: \(self.probe.pids.count), observers: \(observers.count)")
-        let target = probe.target
-        Task.detached { [weak self] in await self?.pressCompleted(target.press()) }
-    }
-
+        let timer = Timer(timeInterval: 0.15, repeats: true) { [weak self] _ in Task { @MainActor in self?.requestProbe() } }
+        self.timer = timer; RunLoop.main.add(timer, forMode: .common)
+        logger.info("Native handoff ready; family PIDs: \(self.probe.applications.count), observers: \(observers.count)")
+        Task.detached { [weak self, target = probe.target] in await self?.pressCompleted(target.press()) } }
     private func pressCompleted(_ result: AXError) {
-        guard active else { return }
-        logger.info("Native press returned \(result.rawValue)")
-        // A timeout or missing popup is ambiguous. Never fold merely because
-        // the menu was not observed within a guessed startup deadline.
-        if result == .actionUnsupported || result == .invalidUIElement || result == .apiDisabled || result == .illegalArgument {
-            finish("这个项目暂时无法打开原菜单，可用折叠开关展开后直接点击原图标。")
-        } else {
-            requestProbe()
-        }
-    }
-
+        guard active else { return }; logger.info("Native press returned \(result.rawValue)")
+        // AX timeouts leave presentation unknown.
+        switch result {
+        case .actionUnsupported, .invalidUIElement, .apiDisabled, .illegalArgument: finish("这个项目暂时无法打开原菜单，可用折叠开关展开后直接点击原图标。")
+        default: requestProbe() } }
     func cancel() {
-        active = false
-        timer?.invalidate()
-        timer = nil
-        for monitor in monitors { NSEvent.removeMonitor(monitor) }
-        monitors.removeAll()
-        for observer in observers {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
-        }
-        observers.removeAll()
-    }
-
+        active = false; timer?.invalidate(); timer = nil
+        for monitor in monitors { NSEvent.removeMonitor(monitor) }; monitors.removeAll()
+        for observer in observers { CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes) }
+        observers.removeAll() }
     private func finish(_ message: String? = nil) {
         guard active else { return }
         logger.info("Native handoff finished; observed presentation: \(self.state.didPresent), outside interaction: \(self.outsideInteraction)")
-        cancel()
-        onFinish(message)
-    }
-
+        cancel(); onFinish(message) }
     nonisolated private static func makeObservers(probe: MenuPresentationProbe, context: UnsafeMutableRawPointer) -> [AXObserver] {
         let callback: AXObserverCallback = { _, element, notification, context in
             guard let context else { return }
             let session = Unmanaged<MenuBarInteraction>.fromOpaque(context).takeUnretainedValue()
-            let name = notification as String
-            let identifier = UInt64(CFHash(element))
+            let name = notification as String, identifier = UInt64(CFHash(element))
             MainActor.assumeIsolated {
                 guard session.active else { return }
                 if name == kAXMenuOpenedNotification { session.state.menuOpened(id: identifier) }
                 if name == kAXMenuClosedNotification { session.state.menuClosed(id: identifier) }
-                session.requestProbe()
-            }
-        }
-        var result: [AXObserver] = []
-        for pid in probe.pids {
+                session.requestProbe() } }
+        let notifications = [kAXMenuOpenedNotification, kAXMenuClosedNotification, kAXWindowCreatedNotification, kAXUIElementDestroyedNotification]
+        return probe.applications.compactMap { pid, root in
             var observer: AXObserver?
-            guard AXObserverCreate(pid, callback, &observer) == .success, let observer else { continue }
-            let root = AXUIElementCreateApplication(pid)
-            AXUIElementSetMessagingTimeout(root, 0.1)
-            for name in [kAXMenuOpenedNotification, kAXMenuClosedNotification, kAXWindowCreatedNotification, kAXUIElementDestroyedNotification] {
-                _ = AXObserverAddNotification(observer, root, name as CFString, context)
-            }
-            result.append(observer)
-        }
-        return result
-    }
-
+            guard AXObserverCreate(pid, callback, &observer) == .success, let observer else { return nil }
+            for name in notifications { AXObserverAddNotification(observer, root, name as CFString, context) }
+            return observer } }
     private func installMonitors() {
         let mask: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .keyDown]
-        if let monitor = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: { [weak self] event in
-            Task { @MainActor in self?.observe(event) }
-        }) { monitors.append(monitor) }
-        if let monitor = NSEvent.addLocalMonitorForEvents(matching: mask, handler: { [weak self] event in
-            Task { @MainActor in self?.observe(event) }
-            return event
-        }) { monitors.append(monitor) }
-    }
-
-    private func observe(_ event: NSEvent) {
+        let handler: @Sendable (NSEvent) -> Void = { [weak self] event in
+            let keyCode = event.type == .keyDown ? event.keyCode : nil
+            Task { @MainActor in self?.observe(keyCode: keyCode) } }
+        monitors = [NSEvent.addGlobalMonitorForEvents(matching: mask, handler: handler),
+                    NSEvent.addLocalMonitorForEvents(matching: mask) { event in handler(event); return event }].compactMap { $0 } }
+    private func observe(keyCode: UInt16?) {
         guard active else { return }
-        if event.type == .keyDown {
-            guard event.keyCode == 53 else { return }
-        } else {
-            // Use the worker's latest snapshot, never remote AX queries here.
+        if let keyCode { guard keyCode == 53 else { return } } else {
             guard let snapshot = lastSnapshot else { return }
             let mouse = NSEvent.mouseLocation
             let point = CGPoint(x: mouse.x, y: (NSScreen.screens.first?.frame.maxY ?? 0) - mouse.y)
-            if snapshot.windows.values.contains(where: { $0.contains(point) }) || snapshot.targetFrame?.contains(point) == true { return }
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-            self?.outsideInteraction = true
-            self?.requestProbe()
-        }
-    }
-
+            guard snapshot.windows?.values.contains(where: { $0.contains(point) }) != true,
+                  snapshot.targetFrame?.contains(point) != true else { return } }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in self?.outsideInteraction = true; self?.requestProbe() } }
     private func requestProbe() {
         guard active, !probePending else { return }
-        probePending = true
-        let probe = self.probe
-        let baseline = baselineWindows
-        Task.detached { [weak self] in
-            let snapshot = probe.scan(baseline: baseline)
-            await self?.apply(snapshot)
-        }
-    }
-
+        probePending = true; let probe = self.probe, baseline = baselineWindows
+        Task.detached { [weak self] in let snapshot = probe.scan(baseline: baseline); await self?.apply(snapshot) } }
     private func apply(_ snapshot: MenuPresentationSnapshot) {
-        probePending = false
-        guard active else { return }
+        probePending = false; guard active else { return }
         lastSnapshot = snapshot
-        if !snapshot.windows.isEmpty { didObservePopupWindow = true }
-        if snapshot.targetTerminated { finish(); return }
-        var visibility = snapshot.visibility
-        if visibility == .unknown && snapshot.windowServerAvailable && snapshot.windows.isEmpty &&
-            (state.didReceiveClose || didObservePopupWindow) {
-            // Disappearance of a positively observed popup is valid evidence,
-            // even when unrelated main-window AX contents are inaccessible.
-            visibility = .absent
-        }
-        if state.shouldFinish(visibility: visibility, outsideInteraction: outsideInteraction) { finish() }
-    }
+        if snapshot.windows?.isEmpty == false { didObservePopupWindow = true }
+        guard !snapshot.targetTerminated else { return finish() }
+        let popupDisappeared = snapshot.windows?.isEmpty == true && (state.didReceiveClose || didObservePopupWindow)
+        let visibility = snapshot.visibility == .unknown && popupDisappeared ? .absent : snapshot.visibility
+        if state.shouldFinish(visibility: visibility, outsideInteraction: outsideInteraction) { finish() } }
+}
+enum NativeMenuVisibility { case visible, absent, unknown }
+struct NativeMenuSessionState {
+    private var menus = Set<UInt64>(), emptySamples = 0, nextToken: UInt64 = 0
+    var menuDepth: Int { menus.count }
+    private(set) var didPresent = false, didReceiveClose = false
+    mutating func menuOpened() { nextToken += 1; menuOpened(id: nextToken) }
+    mutating func menuOpened(id: UInt64) { menus.insert(id); didPresent = true; didReceiveClose = false; emptySamples = 0 }
+    mutating func menuClosed() { if let id = menus.first { menuClosed(id: id) } }
+    mutating func menuClosed(id: UInt64) { menus.remove(id); didPresent = true; didReceiveClose = true }
+    mutating func shouldFinish(presentationVisible: Bool, outsideInteraction: Bool = false) -> Bool {
+        shouldFinish(visibility: presentationVisible ? .visible : .absent, outsideInteraction: outsideInteraction) }
+    mutating func shouldFinish(visibility: NativeMenuVisibility, outsideInteraction: Bool = false) -> Bool {
+        switch visibility {
+        case .visible: didPresent = true; emptySamples = 0; return false
+        case .unknown: emptySamples = 0; return outsideInteraction && menuDepth == 0
+        case .absent:
+            if outsideInteraction { return true }
+            guard menus.isEmpty, didPresent else { return false }
+            // Allow time for a replacement submenu.
+            emptySamples += 1; return emptySamples >= 3 } }
 }

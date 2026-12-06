@@ -7,1229 +7,700 @@ import CoreLocation
 import Foundation
 import ServiceManagement
 
-enum BluetoothGate {
-    case pending
-    case asking
-    case denied
-    case ready
-}
-
+enum BluetoothGate { case pending, asking, denied, ready }
 enum OutputKind: Equatable {
-    case mac
-    case wired
-    case bluetooth
-    case other
-
-    var label: String {
-        switch self {
-        case .mac: "这台 Mac"
-        case .wired: "有线"
-        case .bluetooth: "蓝牙"
-        case .other: ""
-        }
-    }
-
-    var symbolName: String {
-        switch self {
-        case .mac: "laptopcomputer"
-        case .wired, .bluetooth: "headphones"
-        case .other: "speaker.wave.2"
-        }
-    }
-
+    case mac, wired, bluetooth, other
+    var label: String { presentation.label }
+    var symbolName: String { presentation.symbol }
+    fileprivate var presentation: (label: String, symbol: String, rank: Int) { switch self {
+        case .mac: ("这台 Mac", "laptopcomputer", 0)
+        case .wired: ("有线", "headphones", 1)
+        case .bluetooth: ("蓝牙", "headphones", 2)
+        case .other: ("", "speaker.wave.2", 3) } }
     static func classify(name: String, transport: UInt32) -> OutputKind {
         if transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE {
-            return .bluetooth
-        }
+            return .bluetooth }
         let folded = name.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
         if folded.contains("headphone") || folded.contains("headset") || folded.contains("耳机") || folded.contains("earpod") {
-            return .wired
-        }
-        if transport == kAudioDeviceTransportTypeBuiltIn {
-            return .mac
-        }
-        return .other
-    }
+            return .wired }
+        return transport == kAudioDeviceTransportTypeBuiltIn ? .mac : .other }
 }
-
 enum AudioRowOperation: Equatable { case connecting, waitingForOutput, switching, disconnecting }
 enum AudioRowFailure: Equatable { case connection, routing, disconnection }
 enum AppearanceChoice: String, CaseIterable { case light = "浅色", dark = "深色", automatic = "自动" }
-
-private struct AudioSelection: Equatable, Sendable {
-    var id: String
-    var uid: String
-}
-
+private struct AudioSelection: Equatable, Sendable { var id: String, uid: String }
 struct OutputItem: Identifiable, Equatable {
-    var id: String
-    var name: String
-    var kind: OutputKind
-    var isCurrent: Bool
-    var pending: Bool
-    var battery: String?
-    var failed = false
-    var pendingSelection: Bool? = nil
-    var bluetoothAddress: String? = nil
-    var audioUID: String? = nil
-    var connected = true
-    var operation: AudioRowOperation? = nil
-    var failure: AudioRowFailure? = nil
-    var wasOfflineAtRequest = false
-
+    var id: String, name: String, kind: OutputKind, isCurrent: Bool, pending: Bool, battery: String? = nil
+    var failed = false, pendingSelection: Bool? = nil, bluetoothAddress: String? = nil, audioUID: String? = nil
+    var connected = true, operation: AudioRowOperation? = nil, failure: AudioRowFailure? = nil, wasOfflineAtRequest = false
     var isInPairedGroup: Bool { bluetoothAddress != nil && (!connected || (pending && wasOfflineAtRequest)) }
-
     var switchOn: Bool { pendingSelection ?? isCurrent }
-
-    var symbolName: String {
-        kind.symbolName
-    }
-
+    var symbolName: String { kind.symbolName }
     var subtitle: String {
-        if let operation {
-            switch operation {
-            case .connecting: return "连接中…"
-            case .waitingForOutput: return "已连接，正在准备声音…"
-            case .switching: return "正在切换"
-            case .disconnecting: return "正在断开"
-            }
-        }
-        if let failure {
-            switch failure {
-            case .connection: return "连接失败，请唤醒耳机后重试"
-            case .routing: return connected ? "已连接，声音切换失败，请重试" : "声音切换失败，请重试"
-            case .disconnection: return "未能断开，请重试"
-            }
-        }
-        if pending { return "正在切换" }
-        if failed { return "切换失败，请重试" }
+        switch (operation, failure) {
+        case (.connecting, _): return "连接中…"
+        case (.waitingForOutput, _): return "已连接，正在准备声音…"
+        case (.switching, _): return "正在切换"
+        case (.disconnecting, _): return "正在断开"
+        case (nil, .connection): return "连接失败，请唤醒耳机后重试"
+        case (nil, .routing): return connected ? "已连接，声音切换失败，请重试" : "声音切换失败，请重试"
+        case (nil, .disconnection): return "未能断开，请重试"
+        case (nil, nil): break }
+        if pending || failed { return pending ? "正在切换" : "切换失败，请重试" }
         let charge = battery.map { " · \($0)" } ?? ""
-        if bluetoothAddress != nil {
-            return (isCurrent ? "正在使用" : connected ? "已连接" : "未连接") + (connected ? charge : "")
-        }
-        if isCurrent {
-            let base = kind.label.isEmpty ? "输出" : "输出 · \(kind.label)"
-            return base + charge
-        }
-        if kind.label.isEmpty { return battery ?? "" }
-        return kind.label + charge
-    }
-
-    var actionTitle: String {
-        if isCurrent { return "当前输出" }
-        if bluetoothAddress != nil && !connected { return "连接" }
-        if failure != nil || failed { return "重试" }
-        return "使用"
-    }
-
-    var kindRank: Int {
-        switch kind {
-        case .mac: 0
-        case .wired: 1
-        case .bluetooth: 2
-        case .other: 3
-        }
-    }
+        if bluetoothAddress != nil { return (isCurrent ? "正在使用" : connected ? "已连接" : "未连接") + (connected ? charge : "") }
+        let label = kind.label; if isCurrent { return (label.isEmpty ? "输出" : "输出 · \(label)") + charge }
+        return label.isEmpty ? battery ?? "" : label + charge }
+    var actionTitle: String { if isCurrent { return "当前输出" }
+        if bluetoothAddress != nil && !connected { return "连接" }; if failure != nil || failed { return "重试" }
+        return "使用" }
+    var kindRank: Int { kind.presentation.rank }
 }
-
 struct DeviceItem: Identifiable, Equatable {
     var id: String { address }
-    var address: String
-    var name: String
-    var kind: DeviceKind
-    var connected: Bool
-    var pending: Bool
-    var failed: Bool
-    var battery: String?
-    var pendingConnection: Bool? = nil
-
-    var switchOn: Bool {
-        pendingConnection ?? connected
-    }
-
+    var address: String, name: String, kind: DeviceKind, connected: Bool, pending: Bool, failed: Bool
+    var battery: String? = nil, pendingConnection: Bool? = nil
+    var switchOn: Bool { pendingConnection ?? connected }
     var symbolName: String { kind.symbolName }
-
-    var subtitle: String {
-        if pending { return pendingConnection == false ? "正在断开" : "正在连接" }
-        if failed { return connected ? "未能断开，请重试" : "未能连接，请重试" }
-        if let battery, !battery.isEmpty { return battery }
-        if connected { return "已连接" }
-        return ""
-    }
+    var subtitle: String { if pending { return pendingConnection == false ? "正在断开" : "正在连接" }
+        if failed { return connected ? "未能断开，请重试" : "未能连接，请重试" }; if let battery, !battery.isEmpty { return battery }
+        return connected ? "已连接" : "" }
 }
 
-@MainActor
-@Observable final class AppModel {
-    let appearanceState = AppearanceState()
-    let audioState = AudioState()
-    let deviceState = DeviceState()
-    let menuState = MenuBarState()
-    let settingsState = SettingsState()
-    let screenLockState = ScreenLockState()
+@MainActor @Observable final class AppModel {
+    let appearanceState = AppearanceState(), audioState = AudioState(), deviceState = DeviceState()
+    let menuState = MenuBarState(), settingsState = SettingsState()
+    let screenLockState = ScreenLockState(), keepAwakeState = KeepAwakeState()
+    @ObservationIgnored let keepAwake: KeepAwakeController
+    @ObservationIgnored let hotKeys: GlobalHotKeyCenter
     @ObservationIgnored var screenLockAction: () throws -> Void = { try NativeScreenLock.shared.lock() }
+    @ObservationIgnored var isSessionLocked: () -> Bool = {
+        ((CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue == true }
     let permissions = PermissionCenter()
-    var isDark: Bool {
-        get { appearanceState.isDark }
-        set { if appearanceState.isDark != newValue { appearanceState.isDark = newValue } }
-    }
-    var scheduleMode: ScheduleMode {
-        get { appearanceState.scheduleMode }
-        set { if appearanceState.scheduleMode != newValue { appearanceState.scheduleMode = newValue } }
-    }
-    var customStart: Int {
-        get { appearanceState.customStart }
-        set { if appearanceState.customStart != newValue { appearanceState.customStart = newValue } }
-    }
-    var customEnd: Int {
-        get { appearanceState.customEnd }
-        set { if appearanceState.customEnd != newValue { appearanceState.customEnd = newValue } }
-    }
-    var launchAtLogin: Bool {
-        get { settingsState.launchAtLogin }
-        set { if settingsState.launchAtLogin != newValue { settingsState.launchAtLogin = newValue } }
-    }
-    var outputs: [OutputItem] {
-        get { audioState.outputs }
-        set { if audioState.outputs != newValue { audioState.outputs = newValue } }
-    }
-    var inputs: [DeviceItem] {
-        get { deviceState.inputs }
-        set { if deviceState.inputs != newValue { deviceState.inputs = newValue } }
-    }
-    var permissionMessage: String? {
-        get { appearanceState.permissionMessage }
-        set { if appearanceState.permissionMessage != newValue { appearanceState.permissionMessage = newValue } }
-    }
-    var scheduleMenuVisible: Bool {
-        get { appearanceState.scheduleMenuVisible }
-        set { if appearanceState.scheduleMenuVisible != newValue { appearanceState.scheduleMenuVisible = newValue } }
-    }
-    var menuBarFolded: Bool {
-        get { menuState.folded }
-        set { if menuState.folded != newValue { menuState.folded = newValue } }
-    }
-    var menuBarIcons: [MenuBarIcon] {
-        get { menuState.icons }
-        set { if menuState.icons != newValue { menuState.icons = newValue } }
-    }
-    var menuBarRevealed: Bool {
-        get { menuState.revealed }
-        set { if menuState.revealed != newValue { menuState.revealed = newValue } }
-    }
-    var menuBarNeedsAccess: Bool {
-        get { menuState.needsAccess }
-        set { if menuState.needsAccess != newValue { menuState.needsAccess = newValue } }
-    }
-    var menuBarMessage: String? {
-        get { menuState.message }
-        set {
-            if menuState.message != newValue {
-                menuState.message = newValue
-                if newValue == nil { menuState.messageOpensPermissions = false }
-            }
-        }
-    }
-    var menuBarMessageOpensPermissions: Bool {
-        get { menuState.messageOpensPermissions }
-        set { if menuState.messageOpensPermissions != newValue { menuState.messageOpensPermissions = newValue } }
-    }
-    var menuBarOpening: Bool {
-        get { menuState.opening }
-        set { if menuState.opening != newValue { menuState.opening = newValue } }
-    }
-    var bluetoothGate: BluetoothGate {
-        get { deviceState.bluetoothGate }
-        set { if deviceState.bluetoothGate != newValue { deviceState.bluetoothGate = newValue } }
-    }
-
-    let store: SettingsStore
-    let bluetooth = BluetoothService()
-    let ble = BLEBatteryMonitor()
-    private let locationFetcher: any SolarLocationFetching
-    private let loginItem: any LoginItemManaging
+    var isDark: Bool { get { appearanceState.isDark } set { assign(appearanceState, \.isDark, newValue) } }
+    var scheduleMode: ScheduleMode { get { appearanceState.scheduleMode } set { assign(appearanceState, \.scheduleMode, newValue) } }
+    var customStart: Int { get { appearanceState.customStart } set { assign(appearanceState, \.customStart, newValue) } }
+    var customEnd: Int { get { appearanceState.customEnd } set { assign(appearanceState, \.customEnd, newValue) } }
+    var launchAtLogin: Bool { get { settingsState.launchAtLogin } set { assign(settingsState, \.launchAtLogin, newValue) } }
+    var outputs: [OutputItem] { get { audioState.outputs } set { assign(audioState, \.outputs, newValue) } }
+    var inputs: [DeviceItem] { get { deviceState.inputs } set { assign(deviceState, \.inputs, newValue) } }
+    var permissionMessage: String? { get { appearanceState.permissionMessage } set { assign(appearanceState, \.permissionMessage, newValue) } }
+    var scheduleMenuVisible: Bool { get { appearanceState.scheduleMenuVisible } set { assign(appearanceState, \.scheduleMenuVisible, newValue) } }
+    var menuBarFolded: Bool { get { menuState.folded } set { assign(menuState, \.folded, newValue) } }
+    var menuBarIcons: [MenuBarIcon] { get { menuState.icons } set { assign(menuState, \.icons, newValue) } }
+    var menuBarRevealed: Bool { get { menuState.revealed } set { assign(menuState, \.revealed, newValue) } }
+    var menuBarNeedsAccess: Bool { get { menuState.needsAccess } set { assign(menuState, \.needsAccess, newValue) } }
+    var menuBarMessage: String? { get { menuState.message }
+        set { guard menuState.message != newValue else { return }
+            menuState.message = newValue; if newValue == nil { menuState.messageOpensPermissions = false } } }
+    private func assign<Object: AnyObject, Value: Equatable>(
+        _ object: Object, _ key: ReferenceWritableKeyPath<Object, Value>, _ value: Value
+    ) {
+        if object[keyPath: key] != value { object[keyPath: key] = value } }
+    var menuBarMessageOpensPermissions: Bool { get { menuState.messageOpensPermissions } set { assign(menuState, \.messageOpensPermissions, newValue) } }
+    var menuBarOpening: Bool { get { menuState.opening } set { assign(menuState, \.opening, newValue) } }
+    var bluetoothGate: BluetoothGate { get { deviceState.bluetoothGate } set { assign(deviceState, \.bluetoothGate, newValue) } }
+    private struct MenuBarWork { var deferred = false, reconcileTask: Task<Void, Never>?, reconcilePending = false
+        var pendingOwners = Set<String>(), retryWaveOwners = Set<String>(), retries = 0, observing = false
+        var scanning = false, scannedAt = Date.distantPast, transitioning = false
+        var items: [String: MenuBarIcon] = [:], revision = 0, foldRevision = 0, layoutRevision = 0
+        var session: MenuBarInteraction? }
+    @ObservationIgnored private var fold = MenuBarWork()
+    private struct HardwareWork {
+        var task: Task<Void, Never>?, dirty = false, wantsBattery = false, revision = 0, bluetoothStarted = false
+        var bluetoothStarting = false, pairedNames: [(address: String, name: String)] = []
+        var batteries: [String: String] = [:] }
+    @ObservationIgnored private var hardware = HardwareWork()
+    private struct AudioWork {
+        var requested: String?, disconnects: [String: Task<Void, Never>] = [:], rowRevisions: [String: Int] = [:]
+        var revision = 0, headphoneTask: Task<Void, Never>?, deviceRevision = 0; var endpointWait: Task<Void, any Error>?
+        var connections: [String: (id: UUID, connected: Bool, task: Task<Bool, Never>)] = [:]
+        var volume: VolumeCommand?, volumeRevision = 0, inputRevision = 0, inputPending = false
+        var lockStart: ContinuousClock.Instant?, lockAttempts = 0, lockFailures = 0; var lockCooldown: Task<Void, Never>? }
+    @ObservationIgnored private var audio = AudioWork()
+    let store: SettingsStore; let bluetooth = BluetoothService(), ble = BLEBatteryMonitor()
+    private let locationFetcher: any SolarLocationFetching, loginItem: any LoginItemManaging
     @ObservationIgnored private var solarLocationPending = false
     @ObservationIgnored private var scheduleTimer: Timer?
     @ObservationIgnored private var panelVisible = false
-    @ObservationIgnored private var bluetoothStarted = false
-    @ObservationIgnored private var bluetoothStarting = false
-    @ObservationIgnored private var pairedNames: [(address: String, name: String)] = []
-    @ObservationIgnored private var hardwareBatteries: [String: String] = [:]
-    @ObservationIgnored private var menuBarReconcileTask: Task<Void, Never>?
-    @ObservationIgnored private var menuBarReconcilePending = false
-    @ObservationIgnored private var observesMenuBarEnvironment = false
-    @ObservationIgnored private var menuBarRefreshPending = false
-    @ObservationIgnored private var menuBarRefreshedAt = Date.distantPast
-    @ObservationIgnored private var menuBarTransitionPending = false
-    @ObservationIgnored private var latestMenuBarItems: [String: MenuBarIcon] = [:]
-    @ObservationIgnored private var menuBarRevision = 0
-    @ObservationIgnored private var menuBarFoldRevision = 0
-    @ObservationIgnored private var menuBarLayoutRevision = 0
-    @ObservationIgnored private var menuBarInteraction: MenuBarInteraction?
-    private let services: SwitchServices
-    private let menuServices: MenuBarServices
-    @ObservationIgnored private var hardwareTask: Task<Void, Never>?
-    @ObservationIgnored private var hardwareDirty = false
-    @ObservationIgnored private var hardwareWantsBattery = false
-    @ObservationIgnored private var hardwareRevision = 0
-    @ObservationIgnored private var requestedAudio: String?
-    @ObservationIgnored private var disconnectTasks: [String: Task<Void, Never>] = [:]
-    @ObservationIgnored private var headphoneRowRevisions: [String: Int] = [:]
-    @ObservationIgnored private var audioIntentRevision = 0
-    @ObservationIgnored private var headphoneTask: Task<Void, Never>?
-    @ObservationIgnored private var headphoneConnections: [String: (id: UUID, connected: Bool, task: Task<Bool, Never>)] = [:]
+    private let services: SwitchServices, menuServices: MenuBarServices
     @ObservationIgnored private var deviceCommands: [String: LatestRequest<Bool>] = [:]
-    // Initialized after the service dependencies so callbacks can capture self.
     @ObservationIgnored private var appearanceCommands: LatestRequest<AppearanceIntent>!
     @ObservationIgnored private var audioCommands: LatestRequest<AudioSelection>!
-
+    @ObservationIgnored private var volumeCommands: LatestRequest<VolumeCommand>!
+    @ObservationIgnored private var inputCommands: LatestRequest<InputSelection>!
+    private struct InputSelection: Equatable, Sendable { var uid: String, automatic: Bool }
     init(services: SwitchServices? = nil, store: SettingsStore = SettingsStore(), menuServices: MenuBarServices = .live,
-         locationFetcher: any SolarLocationFetching = LocationFetcher(), loginItem: any LoginItemManaging = NativeLoginItemManager()) {
-        self.store = store
-        self.services = services ?? SwitchServices.live(bluetooth: bluetooth)
-        self.menuServices = menuServices
-        self.locationFetcher = locationFetcher
-        self.loginItem = loginItem
-        audioState.recentHeadphoneID = store.recentHeadphoneID
-        appearanceCommands = LatestRequest(
-            operation: { [services = self.services] intent in
-                await SwitchTrace.operation("appearance") { await services.appearance(intent) }
-            },
-            completion: { [weak self] intent, ok in self?.appearanceCompleted(intent, ok: ok) }
-        )
-        audioCommands = LatestRequest(
-            operation: { [weak self] selection in
-                guard let self, self.requestedAudio == selection.id else { return false }
-                return await SwitchTrace.operation("audio") { await self.services.audio(selection.uid) }
-            },
-            completion: { [weak self] selection, ok in self?.audioCompleted(selection, ok: ok) }
-        )
-    }
-
+         locationFetcher: any SolarLocationFetching = LocationFetcher(), loginItem: any LoginItemManaging = NativeLoginItemManager(),
+         keepAwakeBackend: (any KeepAwakeBackend)? = nil, hotKeyBackend: (any HotKeyBackend)? = nil) {
+        (self.store, self.services) = (store, services ?? SwitchServices.live(bluetooth: bluetooth))
+        (self.menuServices, self.locationFetcher, self.loginItem) = (menuServices, locationFetcher, loginItem)
+        self.keepAwake = KeepAwakeController(backend: keepAwakeBackend, state: keepAwakeState)
+        (self.hotKeys, audioState.recentHeadphoneID) = (GlobalHotKeyCenter(backend: hotKeyBackend), store.recentHeadphoneID)
+        (audioState.lockedInputUID, audioState.lockedInputName) = (store.lockedInputUID, store.lockedInputName)
+        (menuState.pinnedKeys, menuState.pinnedLabels) = (store.pinnedMenuBarKeys, store.pinnedMenuBarLabels)
+        (menuState.recentKeys, settingsState.rememberMenuBarFold) = (store.recentMenuBarKeys, store.rememberMenuBarFold)
+        (settingsState.showAllAudioOutputs, settingsState.hotKeys) = (store.showAllAudioOutputs, store.hotKeys)
+        appearanceCommands = LatestRequest( operation: { [services = self.services] intent in
+                await SwitchTrace.operation("appearance") { await services.appearance(intent) } },
+            completion: { [weak self] intent, ok in self?.appearanceCompleted(intent, ok: ok) })
+        audioCommands = LatestRequest( operation: { [weak self] selection in
+                guard let self, self.audio.requested == selection.id else { return false }
+                return await SwitchTrace.operation("audio") { await self.services.audio(selection.uid) } },
+            completion: { [weak self] selection, ok in self?.audioCompleted(selection, ok: ok) })
+        volumeCommands = LatestRequest( operation: { [services = self.services] command in
+                await SwitchTrace.operation("volume") { await services.applyVolume(command) } }, completion: { [weak self] _, _ in
+                guard let self else { return }; audio.volume = nil
+                requestHardwareRefresh(includeBattery: false) })
+        inputCommands = LatestRequest( operation: { [weak self, services = self.services] selection in
+                guard !selection.automatic || self?.audioState.lockedInputUID == selection.uid else { return false }
+                return await SwitchTrace.operation("audio-input") { await services.selectInput(selection.uid) } },
+            completion: { [weak self] selection, ok in guard let self else { return }
+                audio.inputPending = false; if selection.automatic, audioState.lockedInputUID == selection.uid {
+                    audio.lockFailures = ok ? 0 : audio.lockFailures + 1 }
+                self.requestHardwareRefresh(includeBattery: false) }) }
     @ObservationIgnored var setMenuBarSpacer: ((Bool) -> Void)?
     @ObservationIgnored var applyMenuBarLayout: ((Bool, @escaping @MainActor @Sendable (MenuBarLayoutFailure?) -> Void) -> Void)?
     @ObservationIgnored var dismissPanel: ((@escaping () -> Void) -> Void)?
     @ObservationIgnored var presentPanel: (() -> Void)?
-
-    var appearanceSwitchOn: Bool {
-        appearanceState.requested ?? (scheduleMode != .off || isDark)
-    }
-
+    var appearanceSwitchOn: Bool { appearanceState.requested ?? (scheduleMode != .off || isDark) }
     var appearanceChoice: AppearanceChoice {
-        if scheduleMode != .off { return .automatic }
-        return (appearanceState.requested ?? isDark) ? .dark : .light
-    }
-
+        scheduleMode != .off ? .automatic : (appearanceState.requested ?? isDark) ? .dark : .light }
     func selectAppearance(_ choice: AppearanceChoice) {
-        if choice == .automatic {
-            selectSchedule(store.automaticSchedule)
-            return
-        }
-        let previous = scheduleMode
-        if previous != .off { store.automaticSchedule = previous }
-        scheduleMode = .off
-        store.scheduleMode = .off
-        appearanceState.requested = choice == .dark
-        permissionMessage = nil
-        appearanceCommands.submit(AppearanceIntent(dark: choice == .dark, fromUser: true, rollback: previous))
-    }
-
-    var appearanceSubtitle: String {
-        if appearanceState.requested != nil { return "正在切换" }
-        if let permissionMessage { return permissionMessage }
-        switch scheduleMode {
-        case .off:
-            return isDark ? "深色" : "浅色"
-        case .solar:
-            return "日出到日落"
-        case .fixed:
-            return "18:00–06:00"
-        case .custom:
-            return Solar.formatRange(start: customStart, end: customEnd)
-        }
-    }
-
-    /// The closed-panel preparation observes only fields rendered by its sections.
+        if choice == .automatic { selectSchedule(store.automaticSchedule); return }
+        let previous = scheduleMode; if previous != .off { store.automaticSchedule = previous }
+        (scheduleMode, store.scheduleMode) = (.off, .off); requestAppearance(choice == .dark, rollback: previous) }
+    var appearanceSubtitle: String { if appearanceState.requested != nil { return "正在切换" }
+        if let permissionMessage { return permissionMessage }; switch scheduleMode {
+        case .off: return isDark ? "深色" : "浅色"
+        case .solar: return "日出到日落"
+        case .fixed: return "18:00–06:00"
+        case .custom: return Solar.formatRange(start: customStart, end: customEnd) } }
     func trackPanelPresentation() {
         _ = (isDark, scheduleMode, customStart, customEnd, permissionMessage, appearanceState.requested)
-        _ = (outputs, audioState.recentHeadphoneID, inputs, bluetoothGate)
+        _ = (outputs, audioState.recentHeadphoneID, audioState.volume, audioState.audioInputs, audioState.lockedInputUID,
+             inputs, bluetoothGate)
         _ = (menuBarFolded, menuBarIcons, menuBarRevealed, menuBarNeedsAccess, menuBarMessage,
-             menuBarMessageOpensPermissions, menuBarOpening, menuState.refreshing, menuState.layoutPending, menuState.recoveryPending)
+             menuBarMessageOpensPermissions, menuBarOpening, menuState.refreshing, menuState.layoutPending, menuState.recoveryPending,
+             menuState.pinnedKeys, menuState.recentKeys, menuState.searchActive, menuState.searchQuery, menuState.searchSelection)
         _ = (screenLockState.pending, screenLockState.message)
+        _ = (keepAwakeState.active, keepAwakeState.remainingMinutes, keepAwakeState.message)
     }
-
-    func start() {
-        MenuBarPrefs.restoreIfNeeded()
-        refreshMenuBarItems()
-        scheduleMode = store.scheduleMode
-        customStart = store.customStart
-        customEnd = store.customEnd
-        launchAtLogin = store.launchAtLogin
-        isDark = AppearanceService.isDark()
-        // Existing permission can be reflected before first presentation.
-        // Do not swap a permission placeholder for device rows mid-opening.
-        switch CBCentralManager.authorization {
+    func start() { MenuBarPrefs.restoreIfNeeded()
+        refreshMenuBarItems(); (scheduleMode, customStart, customEnd) = (store.scheduleMode, store.customStart, store.customEnd)
+        (launchAtLogin, isDark) = (store.launchAtLogin, AppearanceService.isDark()); switch CBCentralManager.authorization {
         case .allowedAlways: bluetoothGate = .ready
         case .denied, .restricted: bluetoothGate = .denied
-        default: bluetoothGate = .pending
-        }
-        if launchAtLogin {
-            applyLaunchAtLogin(true)
-        }
-        bluetooth.onDevicesChanged = { [weak self] in
-            Task { @MainActor in
-                guard let self, self.bluetoothStarted else { return }
-                self.requestHardwareRefresh(includeBattery: self.panelVisible)
-            }
-        }
-        if CBCentralManager.authorization == .allowedAlways {
-            // Register existing-permission notifications during startup,
-            // rather than during the first popover's opening frames.
-            bluetooth.start()
-            bluetoothStarted = true
-        }
-        applyScheduleIfNeeded()
-        armScheduleTimer()
-        requestHardwareRefresh(includeBattery: false)
-        ble.onUpdate = { [weak self] in
-            Task { @MainActor in
-                self?.applyKnownBatteries()
-            }
-        }
-        AudioOutputService.startWatching { [weak self] in
-            Task { @MainActor in
-                self?.requestHardwareRefresh(includeBattery: false)
-            }
-        }
-        DistributedNotificationCenter.default().addObserver(
-            forName: Notification.Name("AppleInterfaceThemeChangedNotification"),
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in
-                self?.isDark = AppearanceService.isDark()
-            }
-        }
-        NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didWakeNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in
-                self?.applyScheduleIfNeeded()
-                self?.scheduleMenuBarReconcile()
-            }
-        }
-        // App lifecycle is the trigger for keeping a folded bar folded: a new
-        // app can add a status item at launch, on first activation, or remove
-        // it on quit. No timer runs while the bar is folded.
-        observeMenuBarEnvironment()
-    }
-
-    /// Registers the app-lifecycle sources that keep a folded bar folded.
-    /// Separate from `start()` so a test can drive them without applying
-    /// login items, Bluetooth or hardware reads.
-    func observeMenuBarEnvironment() {
-        guard !observesMenuBarEnvironment else { return }
-        observesMenuBarEnvironment = true
-        for name in [NSWorkspace.didLaunchApplicationNotification,
-                     NSWorkspace.didTerminateApplicationNotification,
-                     NSWorkspace.didActivateApplicationNotification,
-                     NSWorkspace.activeSpaceDidChangeNotification] {
-            NSWorkspace.shared.notificationCenter.addObserver(
-                forName: name, object: nil, queue: .main
-            ) { [weak self] _ in
-                Task { @MainActor in self?.scheduleMenuBarReconcile() }
-            }
-        }
-    }
-
-    /// Coalesce a burst of app events into one census. The debounce is a
-    /// bounded confirmation after an event, not a repeating poll: it runs only
-    /// while the bar is folded and stops as soon as the scan settles.
-    private func scheduleMenuBarReconcile() {
+        default: bluetoothGate = .pending }
+        if launchAtLogin { applyLaunchAtLogin(true) }; hotKeys.apply(settingsState.hotKeys)
+        bluetooth.onDevicesChanged = { [weak self] in Task { @MainActor [weak self] in
+                guard let self, self.hardware.bluetoothStarted else { return }
+                requestHardwareRefresh(includeBattery: panelVisible) } }
+        if CBCentralManager.authorization == .allowedAlways { bluetooth.start()
+            hardware.bluetoothStarted = true }
+        applyScheduleIfNeeded(); armScheduleTimer()
+        requestHardwareRefresh(includeBattery: false); ble.onUpdate = { [weak self] in Task { @MainActor in
+                self?.applyKnownBatteries() } }
+        AudioOutputService.startWatching(onDevicesChanged: { [weak self] in self?.audio.deviceRevision += 1
+            self?.audio.endpointWait?.cancel()
+        }) { [weak self] in self?.requestHardwareRefresh(includeBattery: false) }
+        observe(DistributedNotificationCenter.default(), Notification.Name("AppleInterfaceThemeChangedNotification")) {
+            $0.isDark = AppearanceService.isDark() }
+        let workspace = NSWorkspace.shared.notificationCenter
+        observe(workspace, NSWorkspace.didWakeNotification) { $0.applyScheduleIfNeeded()
+            $0.keepAwake.refreshRemaining()
+            $0.scheduleMenuBarReconcile(newLifecycleEvent: true) }
+        observe(workspace, NSWorkspace.sessionDidBecomeActiveNotification) { $0.handleSessionUnlocked() }
+        observe(DistributedNotificationCenter.default(), Notification.Name("com.apple.screenIsUnlocked")) {
+            $0.handleSessionUnlocked() }
+        observeMenuBarEnvironment() }
+    private func observe(_ center: NotificationCenter, _ names: Notification.Name...,
+                         action: @escaping @MainActor @Sendable (AppModel) -> Void) {
+        for name in names { center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in if let self { action(self) } } } } }
+    func observeMenuBarEnvironment() { guard !fold.observing else { return }
+        fold.observing = true; observe(NSWorkspace.shared.notificationCenter,
+                NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification,
+                NSWorkspace.didActivateApplicationNotification, NSWorkspace.activeSpaceDidChangeNotification) {
+            $0.scheduleMenuBarReconcile(newLifecycleEvent: true) } }
+    private func scheduleMenuBarReconcile(newLifecycleEvent: Bool = false) {
         guard menuBarFolded, !menuState.recoveryPending else { return }
-        menuBarReconcilePending = true
-        guard menuBarReconcileTask == nil else { return }
-        menuBarReconcileTask = Task { [weak self] in
-            var attempt = 0
-            while let self, self.menuBarReconcilePending, self.menuBarFolded {
-                self.menuBarReconcilePending = false
-                // An app registers its status item a moment after launching;
-                // retry a few times, then stop whether or not it appeared.
-                let delay = attempt == 0 ? 500 : 1500
-                try? await Task.sleep(for: .milliseconds(delay))
-                guard !Task.isCancelled, self.menuBarFolded else { break }
-                await self.reconcileMenuBarFold()
-                attempt += 1
-                if attempt >= 3 { break }
-                // Continue only when a scan asked to look again (a new icon
-                // appeared, or its native switch was not recorded yet).
-                if !self.menuBarReconcilePending { break }
-            }
-            // The attempts are exhausted or the bar is unfolded; drop a late
-            // request so the next event starts a fresh, bounded burst.
-            self?.menuBarReconcilePending = false
-            self?.menuBarReconcileTask = nil
-        }
-    }
-
-    private func cancelMenuBarReconcile() {
-        menuBarReconcilePending = false
-        menuBarReconcileTask?.cancel()
-        menuBarReconcileTask = nil
-    }
-
-    /// One event-triggered pass: read the current items, then fold only the
-    /// owners that are new. Never re-runs the full ON path, so a late or
-    /// unrecorded app cannot revert the existing fold.
-    private func reconcileMenuBarFold() async {
-        guard menuBarFolded, !menuState.layoutPending, !menuBarTransitionPending,
-              !menuBarOpening, !menuBarRevealed, !menuBarRefreshPending else { return }
-        let revision = menuBarRevision
-        menuBarRefreshPending = true
-        let icons = await menuServices.snapshot()
-        applyMenuBarSnapshot(icons, revision: revision)
-    }
-
-    func panelDidShow() {
-        // Reopening Hasp is an explicit cancellation of a pending handoff.
-        // Its late callback must not close or rearrange the newly opened panel.
-        if menuBarOpening || menuBarRevealed { setMenuBarFolded(menuBarFolded) }
-        preparePanelPresentation()
-        refreshMenuBarItems(force: false)
-        requestHardwareRefresh(includeBattery: false)
-        if CBCentralManager.authorization == .allowedAlways {
-            ble.refresh()
-        }
-        beginBluetoothIfNeeded()
-    }
-
+        if newLifecycleEvent { (fold.retries, fold.retryWaveOwners) = (0, fold.pendingOwners) }
+        guard fold.retries < 3 else { return }; fold.reconcilePending = true
+        guard fold.reconcileTask == nil else { return }; fold.reconcileTask = Task { [weak self] in
+            while let self, self.fold.reconcilePending, self.menuBarFolded, self.fold.retries < 3 {
+                self.fold.reconcilePending = false; let delay = self.fold.retries == 0 ? 150 : 500
+                try? await Task.sleep(for: .milliseconds(delay)); guard !Task.isCancelled, self.menuBarFolded else { break }
+                self.fold.retries += 1; await self.reconcileMenuBarFold() }
+            guard !Task.isCancelled else { return }; self?.fold.reconcilePending = false
+            self?.fold.reconcileTask = nil } }
+    private func cancelMenuBarReconcile() { fold.reconcileTask?.cancel()
+        (fold.reconcilePending, fold.pendingOwners, fold.retryWaveOwners, fold.retries) = (false, [], [], 0)
+        fold.reconcileTask = nil }
+    private func reconcileMenuBarFold() async { guard menuBarFolded, canScanMenuBar else { return }
+        let revision = fold.revision; fold.scanning = true
+        let icons = await menuServices.snapshot(); applyMenuBarSnapshot(icons, revision: revision, retryPending: true) }
+    func panelDidShow() { if menuBarOpening || menuBarRevealed { setMenuBarFolded(menuBarFolded) }
+        keepAwake.refreshRemaining(); preparePanelPresentation()
+        refreshMenuBarItems(force: false); requestHardwareRefresh(includeBattery: false)
+        if CBCentralManager.authorization == .allowedAlways { ble.refresh() }; beginBluetoothIfNeeded() }
     func preparePanelPresentation() {
-        outputs = outputs.sorted(by: sortOutputs)
-        inputs = inputs.sorted(by: sortDevices)
-        panelVisible = true
-    }
-
+        (outputs, inputs, panelVisible) = (outputs.sorted(by: sortOutputs), inputs.sorted(by: sortDevices), true) }
     func openBluetoothSettings() {
         let url = URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Bluetooth")
             ?? URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Bluetooth")!
-        NSWorkspace.shared.open(url)
-    }
-
-    private func beginBluetoothIfNeeded() {
-        switch CBCentralManager.authorization {
-        case .denied, .restricted:
-            bluetoothGate = .denied
-            return
+        NSWorkspace.shared.open(url) }
+    private func beginBluetoothIfNeeded() { switch CBCentralManager.authorization {
+        case .denied, .restricted: bluetoothGate = .denied
         case .allowedAlways:
             bluetoothGate = .ready
-            if bluetoothStarted {
-                requestHardwareRefresh(includeBattery: true)
-            } else {
-                loadBluetooth()
-            }
-        default:
-            // Permission requests belong to an explicit user action in the
-            // permissions page, not to merely opening the panel.
-            bluetoothGate = .pending
-        }
-    }
-
-    private func loadBluetooth() {
-        guard !bluetoothStarting else { return }
-        bluetoothStarting = true
-        let bluetooth = self.bluetooth
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            _ = bluetooth.pairedDevices()
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
+            if hardware.bluetoothStarted { requestHardwareRefresh(includeBattery: true) } else { loadBluetooth() }
+        default: bluetoothGate = .pending } }
+    private func loadBluetooth() { guard !hardware.bluetoothStarting else { return }
+        hardware.bluetoothStarting = true; let bluetooth = self.bluetooth
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in _ = bluetooth.pairedDevices()
+            DispatchQueue.main.async { [weak self] in guard let self else { return }
                 let denied = CBCentralManager.authorization == .denied || CBCentralManager.authorization == .restricted
-                self.bluetoothGate = denied ? .denied : .ready
-                if !denied {
-                    bluetooth.start()
-                    self.bluetoothStarted = true
-                    self.requestHardwareRefresh(includeBattery: self.panelVisible)
-                    if self.panelVisible {
-                        self.ble.refresh()
-                    }
-                }
-                self.bluetoothStarting = false
-            }
-        }
-    }
-
-    func panelDidClose() {
-        panelVisible = false
-        scheduleMenuVisible = false
-        // Reconciliation is not tied to panel visibility: a folded bar keeps
-        // following app launches while the panel is closed.
-    }
-
-    func setMenuBarFolded(_ on: Bool) {
-        SwitchTrace.intent("fold")
-        menuBarRevision += 1
-        menuBarFoldRevision += 1
-        menuBarInteraction?.cancel()
-        menuBarInteraction = nil
-        cancelMenuBarReconcile()
-        accessTimer?.invalidate()
-        menuBarRevealed = false
-        menuBarOpening = false
-        menuBarMessage = nil
-        menuBarMessageOpensPermissions = false
-        menuBarFolded = on
-        if on {
-            menuBarNeedsAccess = !menuServices.isTrusted()
-            if menuBarNeedsAccess {
-                menuBarFolded = false
-                menuBarMessageOpensPermissions = true
-                menuBarMessage = "需要辅助功能权限。请打开「设置 → 权限」启用辅助功能后重试。"
-                return
-            }
-        } else {
-            menuBarNeedsAccess = false
-        }
-        // The modern backend owns the entire prepared batch and its rollback.
-        let revision = menuBarFoldRevision
-        let transition = { [weak self] in
-            guard let self, revision == self.menuBarFoldRevision else { return }
-            self.menuBarTransitionPending = true
-            self.menuServices.transition(on) { [weak self] in
-                guard let self, revision == self.menuBarFoldRevision else { return }
-                self.menuBarTransitionPending = false
-                // Keep complete AX handles and rows warm across a visibility
-                // toggle. App lifecycle events reconcile later changes.
-                if self.menuServices.refreshesAfterTransition || self.menuBarIcons.isEmpty {
-                    self.refreshMenuBarItems()
-                }
-            }
-        }
-        if menuServices.waitsForLayout {
-            requestMenuBarLayout(on) { ok in if ok { transition() } }
-        } else {
-            requestMenuBarLayout(on)
-            transition()
-        }
-    }
-
-    private func requestMenuBarLayout(_ on: Bool, showPending: Bool = true, completed: @escaping (Bool) -> Void = { _ in }) {
-        guard let applyMenuBarLayout else { setMenuBarSpacer?(on); completed(true); return }
-        let revision = menuBarFoldRevision
-        menuBarLayoutRevision += 1
-        let layoutRevision = menuBarLayoutRevision
-        if showPending { menuState.layoutPending = true }
+                bluetoothGate = denied ? .denied : .ready; if !denied { bluetooth.start()
+                    hardware.bluetoothStarted = true; requestHardwareRefresh(includeBattery: panelVisible)
+                    if panelVisible { ble.refresh() } }
+                self.hardware.bluetoothStarting = false } } }
+    func panelDidClose() { (panelVisible, scheduleMenuVisible) = (false, false)
+        clearMenuBarSearch() }
+    struct PinnedMenuBarEntry: Identifiable, Equatable { var id: String { key }
+        var key: String, name: String, icon: MenuBarIcon? }
+    var orderedFoldedMenuBarIcons: [MenuBarIcon] {
+        MenuBarSearch.ordered(menuBarIcons, pinnedKeys: menuState.pinnedKeys, recentKeys: menuState.recentKeys) }
+    var filteredFoldedMenuBarIcons: [MenuBarIcon] {
+        MenuBarSearch.filter(orderedFoldedMenuBarIcons, query: menuState.searchQuery) }
+    var pinnedMenuBarIcons: [MenuBarIcon] { menuBarIcons.filter { isMenuBarIconPinned($0) } }
+    var pinnedMenuBarEntries: [PinnedMenuBarEntry] {
+        let byKey = Dictionary(menuBarIcons.map { (MenuBarPinKey.stableKey(for: $0), $0) }, uniquingKeysWith: { first, _ in first })
+        return menuState.pinnedKeys.sorted().map { key in let icon = byKey[key]
+            let name = icon?.name ?? menuState.pinnedLabels[key] ?? Self.fallbackLabel(forPinKey: key)
+            return PinnedMenuBarEntry(key: key, name: name, icon: icon) } }
+    var selectedSearchMenuBarIcon: MenuBarIcon? { let matches = filteredFoldedMenuBarIcons
+        guard !matches.isEmpty else { return nil }; return matches[max(0, min(menuState.searchSelection, matches.count - 1))] }
+    func isMenuBarIconPinned(_ icon: MenuBarIcon) -> Bool { menuState.pinnedKeys.contains(MenuBarPinKey.stableKey(for: icon)) }
+    func canPinMenuBarIcon(_ icon: MenuBarIcon) -> Bool {
+        ProcessInfo.processInfo.operatingSystemVersion.majorVersion == 27 || icon.id.hasPrefix("system.") }
+    func setMenuBarIconPinned(_ icon: MenuBarIcon, pinned: Bool) {
+        updatePinState(key: MenuBarPinKey.stableKey(for: icon), label: icon.name, pinned: pinned) }
+    func unpinMenuBarKey(_ key: String) { updatePinState(key: key, label: nil, pinned: false) }
+    private func updatePinState(key: String, label: String?, pinned: Bool) { var keys = menuState.pinnedKeys
+        var labels = menuState.pinnedLabels; if pinned { guard keys.insert(key).inserted else { return }
+            if let label, !label.isEmpty { labels[key] = label } } else { guard keys.remove(key) != nil else { return }
+            labels.removeValue(forKey: key) }
+        (menuState.pinnedKeys, menuState.pinnedLabels, store.pinnedMenuBarKeys) = (keys, labels, keys)
+        store.pinnedMenuBarLabels = labels
+        if menuBarFolded && !menuBarRevealed && !menuState.layoutPending && !menuState.recoveryPending {
+            let revision = fold.foldRevision; menuServices.updatePin?(key, pinned, keys) { [weak self] ok in
+                guard let self, revision == self.fold.foldRevision else { return }
+                if !ok { menuBarMessage = pinned ? "未能将图标固定在菜单栏，展开后即可调整。" : "未能隐藏该图标，请确认其显示开关已由系统记录。" }
+                refreshMenuBarItems(force: true) } } }
+    func editMenuBarSearchWithoutFieldEditor(characters: String?, backspace: Bool) -> Bool {
+        let searching = menuState.searchActive || !menuState.searchQuery.isEmpty
+        if backspace { guard searching else { return false }
+            if !menuState.searchQuery.isEmpty { menuState.searchQuery.removeLast() } } else {
+            guard let characters, let scalar = characters.unicodeScalars.first, !CharacterSet.controlCharacters.contains(scalar),
+                  searching || !CharacterSet.whitespacesAndNewlines.contains(scalar) else { return false }
+            menuState.searchActive = true; menuState.searchQuery += characters }
+        menuState.searchSelection = 0; return true }
+    func clearMenuBarSearch() { if menuState.searchActive { menuState.searchActive = false }
+        if !menuState.searchQuery.isEmpty { menuState.searchQuery = "" }
+        if menuState.searchSelection != 0 { menuState.searchSelection = 0 } }
+    func moveMenuBarSearchSelection(_ delta: Int) { let count = filteredFoldedMenuBarIcons.count
+        guard count > 0 else { menuState.searchSelection = 0; return }
+        let clamped = max(0, min(count - 1, menuState.searchSelection))
+        menuState.searchSelection = (clamped + delta + count) % count }
+    func setRememberMenuBarFold(_ on: Bool) { (settingsState.rememberMenuBarFold, store.rememberMenuBarFold) = (on, on) }
+    func restoreSavedFoldOnLaunch() { guard store.rememberMenuBarFold, store.savedMenuBarFolded,
+              !menuState.recoveryPending, !menuBarFolded, menuServices.isTrusted() else { return }
+        fold.deferred = isSessionLocked(); if !fold.deferred { setMenuBarFolded(true) } }
+    func handleSessionUnlocked() { guard fold.deferred, !isSessionLocked() else { return }
+        fold.deferred = false; restoreSavedFoldOnLaunch() }
+    private static func fallbackLabel(forPinKey key: String) -> String { if let module = MenuBarPinKey.systemModule(from: key) {
+            switch module {
+            case "WiFi": return "Wi-Fi"
+            case "Battery": return "电池"
+            case "Sound": return "声音"
+            case "FocusModes": return "专注模式"
+            default: return module } }
+        return MenuBarPinKey.ownerBundle(from: key) ?? key }
+    private func recordMenuBarUsage(_ icon: MenuBarIcon) { let key = MenuBarPinKey.stableKey(for: icon)
+        let recent = [key] + menuState.recentKeys.filter { $0 != key }.prefix(31)
+        (menuState.recentKeys, store.recentMenuBarKeys) = (recent, recent) }
+    private func runMenuBarTransition(_ hidden: Bool, completion: @escaping () -> Void) {
+        if let transitionWithPinned = menuServices.transitionWithPinned {
+            transitionWithPinned(hidden, menuState.pinnedKeys, completion)
+        } else { menuServices.transition(hidden, completion) } }
+    func setMenuBarFolded(_ on: Bool) { SwitchTrace.intent("fold")
+        fold.deferred = false; resetFoldPresentation()
+        menuBarFolded = on; menuBarNeedsAccess = on && !menuServices.isTrusted()
+        guard !menuBarNeedsAccess else {
+            (menuBarFolded, menuBarMessageOpensPermissions) = (false, true)
+            menuBarMessage = "需要辅助功能权限。请打开「设置 → 权限」启用辅助功能后重试。"
+            return }
+        if !on { clearMenuBarSearch() }; let revision = fold.foldRevision
+        let transition = { [weak self] in guard let self, revision == fold.foldRevision else { return }
+            transitionFold(on) { [weak self] in guard let self else { return }
+                if menuServices.refreshesAfterTransition || menuBarIcons.isEmpty { refreshMenuBarItems() } } }
+        let waits = menuServices.waitsForLayout
+        requestMenuBarLayout(on, persistIntent: true) { if waits && $0 { transition() } }; if !waits { transition() } }
+    private func transitionFold(_ folded: Bool, completed: @escaping () -> Void) { let revision = fold.foldRevision
+        fold.transitioning = true
+        runMenuBarTransition(folded) { [weak self] in guard let self, revision == fold.foldRevision else { return }
+            fold.transitioning = false; completed() } }
+    private func requestMenuBarLayout(_ on: Bool, persistIntent: Bool = false, completed: @escaping (Bool) -> Void = { _ in }) {
+        guard let applyMenuBarLayout else { setMenuBarSpacer?(on)
+            if persistIntent { store.savedMenuBarFolded = on }; completed(true)
+            return }
+        let revision = fold.foldRevision; fold.layoutRevision += 1
+        let layoutRevision = fold.layoutRevision; menuState.layoutPending = true
         applyMenuBarLayout(on) { [weak self] error in
-            guard let self, revision == self.menuBarFoldRevision, layoutRevision == self.menuBarLayoutRevision else { return }
-            self.menuState.layoutPending = false
-            guard let error else { self.menuState.recoveryPending = false; completed(true); return }
-            self.menuBarRevision += 1
-            self.menuBarFoldRevision += 1
-            self.menuBarInteraction?.cancel()
-            self.menuBarInteraction = nil
-            self.menuBarFolded = error.stillFolded
-            self.menuState.recoveryPending = error.stillFolded
-            self.menuBarRevealed = false
-            self.menuBarOpening = false
-            self.menuBarNeedsAccess = false
-            self.menuBarMessageOpensPermissions = error.opensPermissions
+            guard let self, revision == self.fold.foldRevision, layoutRevision == self.fold.layoutRevision else { return }
+            menuState.layoutPending = false; guard let error else { menuState.recoveryPending = false
+                if persistIntent { store.savedMenuBarFolded = on }; completed(true)
+                return }
+            self.fold.revision += 1; self.fold.foldRevision += 1
+            self.fold.session?.cancel(); (self.fold.session, self.menuBarFolded) = (nil, error.stillFolded)
+            if persistIntent { self.store.savedMenuBarFolded = error.stillFolded }
+            (self.menuState.recoveryPending, self.menuBarRevealed, self.menuBarOpening) = (error.stillFolded, false, false)
+            (self.menuBarNeedsAccess, self.menuBarMessageOpensPermissions) = (false, error.opensPermissions)
             self.menuBarMessage = error.message
-            self.menuBarTransitionPending = true
-            let rollback = self.menuBarFoldRevision
-            self.menuServices.transition(error.stillFolded) { [weak self] in
-                guard let self, rollback == self.menuBarFoldRevision else { return }
-                self.menuBarTransitionPending = false
-                self.refreshMenuBarItems()
-            }
-            completed(false)
-        }
-    }
-
-    // Warm the same complete cache even while unfolded. Opening/folding only
-    // reveals that cache; a refresh never replaces it with system-only rows.
-    var menuBarScanPending: Bool { menuBarRefreshPending }
-
+            self.transitionFold(error.stillFolded) { [weak self] in self?.refreshMenuBarItems() }; completed(false) } }
+    var menuBarScanPending: Bool { fold.scanning }
+    private var canScanMenuBar: Bool {
+        !fold.transitioning && !menuState.layoutPending && !menuBarOpening && !menuBarRevealed && !fold.scanning }
     func refreshMenuBarItems(force: Bool = true) {
-        guard !menuBarTransitionPending, !menuState.layoutPending, !menuBarOpening, !menuBarRevealed,
-              !menuBarRefreshPending else { return }
-        if !force && Date().timeIntervalSince(menuBarRefreshedAt) < 2 { return }
-        menuBarRefreshPending = true
-        // A spinner is only useful for a cold list. Publishing it on every
-        // warm refresh invalidates the menu section twice for no visible gain.
-        if menuBarIcons.isEmpty && !menuState.refreshing { menuState.refreshing = true }
-        let revision = menuBarRevision
-        Task { [weak self, menuServices] in
-            let icons = await menuServices.snapshot()
-            self?.applyMenuBarSnapshot(icons, revision: revision)
-        }
-    }
-
-    private func applyMenuBarSnapshot(_ icons: [MenuBarIcon], revision: Int) {
-        menuBarRefreshPending = false
+        guard canScanMenuBar, force || Date().timeIntervalSince(fold.scannedAt) >= 2 else { return }; fold.scanning = true
+        if menuBarIcons.isEmpty && !menuState.refreshing { menuState.refreshing = true }; let revision = fold.revision
+        Task { [weak self, menuServices] in let icons = await menuServices.snapshot()
+            self?.applyMenuBarSnapshot(icons, revision: revision) } }
+    private func applyMenuBarSnapshot(_ icons: [MenuBarIcon], revision: Int, retryPending: Bool = false) { fold.scanning = false
         if menuState.refreshing { menuState.refreshing = false }
-        guard revision == menuBarRevision else { refreshMenuBarItems(); return }
-        // Keep the census boundary safe even if a backend repeats an item.
-        var seen = Set<String>()
-        let icons = icons.filter { seen.insert($0.id).inserted }
-        menuBarRefreshedAt = Date()
-        let previousIDs = Set(menuBarIcons.map(\.id))
-        latestMenuBarItems = Dictionary(uniqueKeysWithValues: icons.map { ($0.id, $0) })
-        // Keep fresh AX handles without invalidating the whole glass panel
-        // on every read when names/status have not actually changed.
-        if menuBarIcons != icons { menuBarIcons = icons }
-        let needsAccess = menuBarFolded && !menuServices.isTrusted()
-        if menuBarNeedsAccess != needsAccess { menuBarNeedsAccess = needsAccess }
-        guard menuServices.waitsForLayout, menuBarFolded, !needsAccess else { return }
-        // Icons that appeared after the fold are extended one by one. The full
-        // ON batch would re-plan every owner and, on a single unmapped app,
-        // restore the entire bar.
-        let appeared = icons.filter { !$0.id.hasPrefix("system.") && !previousIDs.contains($0.id) }
-        guard !appeared.isEmpty else { return }
-        extendMenuBarFold(appeared)
-    }
-
-    /// Fold only the apps that appeared after the last full fold. A pending
-    /// owner (Control Center has not recorded its switch yet) asks the
-    /// reconciler to look again; a failure leaves the existing fold alone.
-    private func extendMenuBarFold(_ icons: [MenuBarIcon]) {
-        let revision = menuBarFoldRevision
-        menuServices.extend(icons) { [weak self] ok, pending in
-            guard let self, revision == self.menuBarFoldRevision, self.menuBarFolded else { return }
-            // A pending owner has no native switch yet; re-arm the same
-            // event-driven loop rather than leaving it to the next launch.
-            if ok, !pending.isEmpty { self.scheduleMenuBarReconcile() }
-            self.refreshMenuBarItems(force: true)
-        }
-    }
-
+        guard revision == fold.revision else { refreshMenuBarItems(); return }
+        var seen = Set<String>(); let icons = icons.filter { seen.insert($0.id).inserted }
+        fold.scannedAt = Date(); let previousIDs = Set(menuBarIcons.map(\.id))
+        fold.items = Dictionary(uniqueKeysWithValues: icons.map { ($0.id, $0) }); menuBarIcons = icons
+        let needsAccess = menuBarFolded && !menuServices.isTrusted(); menuBarNeedsAccess = needsAccess
+        guard menuServices.waitsForLayout, menuBarFolded, !needsAccess else { return }; let appeared = icons.filter { icon in
+            guard !icon.id.hasPrefix("system."), !isMenuBarIconPinned(icon) else { return false }
+            if !previousIDs.contains(icon.id) { return true }
+            return retryPending && icon.target.map { fold.pendingOwners.contains($0.bundleIdentifier) } == true }
+        guard !appeared.isEmpty || (retryPending && !fold.pendingOwners.isEmpty) else { return }; extendMenuBarFold(appeared) }
+    private func extendMenuBarFold(_ icons: [MenuBarIcon]) { let revision = fold.foldRevision
+        let done: @MainActor @Sendable (Bool, Set<String>) -> Void = { [weak self] ok, pending in
+            guard let self, revision == self.fold.foldRevision, self.menuBarFolded else { return }
+            if ok { if !pending.isSubset(of: fold.retryWaveOwners) { fold.retryWaveOwners.formUnion(pending)
+                    fold.retries = 0 }
+                fold.pendingOwners = pending; if !pending.isEmpty { scheduleMenuBarReconcile() } }
+            self.refreshMenuBarItems(force: true) }
+        if let extendWithPinned = menuServices.extendWithPinned { extendWithPinned(icons, menuState.pinnedKeys, done)
+        } else { menuServices.extend(icons, done) } }
     func openMenuBarItem(_ icon: MenuBarIcon) {
         guard menuBarFolded, !menuBarOpening, !menuState.layoutPending, !menuState.recoveryPending else { return }
-        let icon = latestMenuBarItems[icon.id] ?? icon
-        menuBarRevision += 1
-        let revision = menuBarRevision
-        menuBarInteraction?.cancel()
-        menuBarInteraction = nil
-        menuBarOpening = true
-        menuBarMessage = nil
-        let begin = { [weak self] in self?.beginMenuBarHandoff(icon, revision: revision) }
-        // Wait for the glass panel's dismissal before changing menu-bar layout.
-        if let dismissPanel { dismissPanel { begin() } } else { begin() }
-    }
-
+        let icon = fold.items[icon.id] ?? icon; recordMenuBarUsage(icon)
+        clearMenuBarSearch(); fold.revision += 1
+        let revision = fold.revision; fold.session?.cancel()
+        (fold.session, menuBarOpening, menuBarMessage) = (nil, true, nil)
+        afterPanelDismissal { [weak self] in self?.beginMenuBarHandoff(icon, revision: revision) } }
     private func beginMenuBarHandoff(_ icon: MenuBarIcon, revision: Int) {
-        guard revision == menuBarRevision, menuBarFolded else { return }
-        menuBarRevealed = true
-        requestMenuBarLayout(false) { [weak self] ok in
-            guard let self else { return }
-            guard ok else { self.presentPanel?(); return }
-            guard revision == self.menuBarRevision, self.menuBarFolded else { return }
-            self.menuServices.transition(false) { [weak self] in
-                guard let self, revision == self.menuBarRevision, self.menuBarFolded else { return }
-                self.resolveMenuBarHandoff(icon, revision: revision)
-            }
-        }
-    }
-
+        guard revision == fold.revision, menuBarFolded else { return }; menuBarRevealed = true
+        requestMenuBarLayout(false) { [weak self] ok in guard let self else { return }
+            guard ok else { presentPanel?(); return }
+            guard revision == fold.revision, menuBarFolded else { return }; runMenuBarTransition(false) { [weak self] in
+                guard let self, revision == fold.revision, menuBarFolded else { return }
+                resolveMenuBarHandoff(icon, revision: revision) } } }
     private func resolveMenuBarHandoff(_ icon: MenuBarIcon, revision: Int) {
         Task { [weak self] in
-            // Wait for Control Center to recreate system items and for AppKit
-            // to lay out restored third-party items before issuing AXPress.
             var target: MenuBarTarget?
-            for _ in 0..<12 {
-                try? await Task.sleep(for: .milliseconds(100))
-                guard let self, revision == self.menuBarRevision, self.menuBarFolded else { return }
+            let deadline = ContinuousClock.now + .seconds(1.2)
+            repeat { guard let self, revision == self.fold.revision, self.menuBarFolded else { return }
                 let resolved = await Task.detached { () -> (MenuBarTarget, CGRect)? in
                     guard let candidate = MenuBarCensus.target(for: icon), candidate.canPress,
-                          let value = MenuBarCensus.attribute(candidate.element, "AXFrame"),
-                          CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
-                    var rect = CGRect.zero
-                    guard AXValueGetValue(unsafeDowncast(value, to: AXValue.self), .cgRect, &rect) else { return nil }
+                          let rect = MenuBarCensus.axRect(candidate.element) else { return nil }
                     return (candidate, rect)
                 }.value
-                if let (candidate, rect) = resolved {
-                    let primaryHeight = NSScreen.screens.first?.frame.maxY ?? 0
+                if let (candidate, rect) = resolved { let primaryHeight = NSScreen.screens.first?.frame.maxY ?? 0
                     let visible = NSScreen.screens.contains { screen in
                         let frame = screen.frame
-                        let quartzFrame = CGRect(x: frame.minX, y: primaryHeight - frame.maxY, width: frame.width, height: frame.height)
-                        return quartzFrame.intersects(rect)
-                    }
-                    if rect.width > 0 && visible { target = candidate; break }
-                }
-            }
-            guard let self, revision == self.menuBarRevision, self.menuBarFolded else { return }
-            self.menuBarOpening = false
-            guard let target else {
-                self.finishMenuBarInteraction("这个项目未提供可用的原菜单入口，可用折叠开关展开后直接点击原图标。")
-                return
-            }
+                        return CGRect(x: frame.minX, y: primaryHeight - frame.maxY,
+                                      width: frame.width, height: frame.height).intersects(rect) }
+                    if rect.width > 0 && visible { target = candidate; break } }
+                try? await Task.sleep(for: .milliseconds(15)) } while ContinuousClock.now < deadline
+            guard let self, revision == self.fold.revision, self.menuBarFolded else { return }; menuBarOpening = false
+            guard let target else { finishMenuBarInteraction("这个项目未提供可用的原菜单入口，可用折叠开关展开后直接点击原图标。")
+                return }
             let session = MenuBarInteraction(target: target) { [weak self] message in
-                guard let self, revision == self.menuBarRevision else { return }
-                self.finishMenuBarInteraction(message)
-            }
-            self.menuBarInteraction = session
-            session.start()
-        }
-    }
-
-    private func finishMenuBarInteraction(_ message: String?) {
-        menuBarInteraction?.cancel()
-        menuBarInteraction = nil
-        menuBarOpening = false
-        menuBarRevealed = false
-        menuBarMessageOpensPermissions = false
-        menuBarMessage = message
-        if menuBarFolded {
-            let revision = menuBarRevision
+                guard let self, revision == self.fold.revision else { return }; finishMenuBarInteraction(message) }
+            self.fold.session = session; session.start() } }
+    private func finishMenuBarInteraction(_ message: String?) { fold.session?.cancel()
+        (fold.session, menuBarOpening, menuBarRevealed, menuBarMessageOpensPermissions) = (nil, false, false, false)
+        menuBarMessage = message; if menuBarFolded { let revision = fold.revision
             requestMenuBarLayout(true) { [weak self] ok in
-                guard let self, ok, revision == self.menuBarRevision, self.menuBarFolded else { return }
-                self.menuServices.transition(true) { [weak self] in
-                    guard let self, revision == self.menuBarRevision else { return }
-                    if message != nil { self.presentPanel?() }
-                }
-            }
-        } else if message != nil {
-            presentPanel?()
-        }
-    }
-
-    func openMenuBarApplication(_ icon: MenuBarIcon) {
-        let icon = latestMenuBarItems[icon.id] ?? icon
-        guard let target = icon.target,
-              let app = NSRunningApplication(processIdentifier: target.pid),
+                guard let self, ok, revision == self.fold.revision, self.menuBarFolded else { return }
+                runMenuBarTransition(true) { [weak self] in guard let self, revision == fold.revision else { return }
+                    if message != nil { presentPanel?() } } } } else if message != nil { presentPanel?() } }
+    func openMenuBarApplication(_ icon: MenuBarIcon) { let icon = fold.items[icon.id] ?? icon
+        guard let target = icon.target, let app = NSRunningApplication(processIdentifier: target.pid),
               let url = MenuBarCensus.ownerApplicationURL(app) else { return }
-        if menuBarRevealed { finishMenuBarInteraction(nil) }
-        // This secondary action is explicitly selected by the user.
-        let configuration = NSWorkspace.OpenConfiguration()
+        if menuBarRevealed { finishMenuBarInteraction(nil) }; let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = true
-        let open = { NSWorkspace.shared.openApplication(at: url, configuration: configuration) }
-        if let dismissPanel { dismissPanel { open() } } else { open() }
-    }
-
-    func restoreMenuBarFold() {
-        menuBarRevision += 1
-        menuBarFoldRevision += 1
-        menuBarTransitionPending = false
-        menuBarInteraction?.cancel()
-        menuBarInteraction = nil
-        cancelMenuBarReconcile()
-        accessTimer?.invalidate()
-        menuBarFolded = false
-        menuBarRevealed = false
-        menuBarOpening = false
-        menuBarNeedsAccess = false
-        menuBarMessage = nil
-        menuBarMessageOpensPermissions = false
-        menuBarIcons = []
-        requestMenuBarLayout(false)
-        MenuBarPrefs.show()
-    }
-
-    @ObservationIgnored private var accessTimer: Timer?
-    @ObservationIgnored private var accessTries = 0
-
-    private func watchMenuBarAccess() {
-        accessTimer?.invalidate()
-        accessTries = 0
-        accessTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] timer in
-            // Scheduled on the main run loop; keep Timer itself in its callback.
-            let finished = MainActor.assumeIsolated {
-                guard let self else { return true }
-                self.accessTries += 1
-                let trusted = MenuBarCensus.isTrusted
-                if trusted, self.menuBarFolded {
-                    self.refreshMenuBarItems()
-                    self.menuBarNeedsAccess = false
-                    NSApp.setActivationPolicy(.accessory)
-                }
-                return trusted || self.accessTries > 20
-            }
-            if finished { timer.invalidate() }
-        }
-    }
-
-    func setAppearanceSwitch(_ on: Bool) {
-        SwitchTrace.intent("appearance")
+        afterPanelDismissal { NSWorkspace.shared.openApplication(at: url, configuration: configuration) } }
+    private func resetFoldPresentation() { fold.revision += 1
+        fold.foldRevision += 1; fold.session?.cancel()
+        fold.session = nil; cancelMenuBarReconcile()
+        (menuBarRevealed, menuBarOpening, menuBarMessage, menuBarMessageOpensPermissions) = (false, false, nil, false) }
+    func restoreMenuBarFold() { resetFoldPresentation()
+        (fold.transitioning, menuBarFolded, menuBarNeedsAccess, menuBarIcons) = (false, false, false, [])
+        requestMenuBarLayout(false); MenuBarPrefs.show() }
+    func setAppearanceSwitch(_ on: Bool) { SwitchTrace.intent("appearance")
         let previous = scheduleMode
         if !on { scheduleMode = .off; store.scheduleMode = .off }
-        appearanceState.requested = on
-        permissionMessage = nil
-        appearanceCommands.submit(AppearanceIntent(dark: on, fromUser: true, rollback: on ? nil : previous))
-        SwitchTrace.applied("appearance-intent")
-    }
-
-    private func appearanceCompleted(_ intent: AppearanceIntent, ok: Bool) {
-        appearanceState.requested = nil
-        if ok {
-            isDark = intent.dark
-            permissionMessage = nil
-        } else {
-            if let previous = intent.rollback, scheduleMode == .off {
-                scheduleMode = previous
-                store.scheduleMode = previous
-            }
-            permissionMessage = AppearanceService.permissionSubtitle
-        }
-        SwitchTrace.applied("appearance-result")
-    }
-
+        requestAppearance(on, rollback: on ? nil : previous); SwitchTrace.applied("appearance-intent") }
+    private func requestAppearance(_ dark: Bool, rollback: ScheduleMode?) {
+        (appearanceState.requested, permissionMessage) = (dark, nil)
+        appearanceCommands.submit(.init(dark: dark, fromUser: true, rollback: rollback)) }
+    private func appearanceCompleted(_ intent: AppearanceIntent, ok: Bool) { appearanceState.requested = nil
+        if ok { (isDark, permissionMessage) = (intent.dark, nil) } else {
+            if let previous = intent.rollback, scheduleMode == .off { (scheduleMode, store.scheduleMode) = (previous, previous) }
+            permissionMessage = AppearanceService.permissionSubtitle }
+        SwitchTrace.applied("appearance-result") }
     func selectSchedule(_ mode: ScheduleMode) {
-        scheduleMode = mode
-        store.scheduleMode = mode
-        store.automaticSchedule = mode
-        permissionMessage = nil
-        if mode == .solar {
-            prepareSolarCoordinate()
-        }
-        applyScheduleIfNeeded()
-        scheduleMenuVisible = false
-    }
-
-    func setCustomStart(_ minutes: Int) {
-        customStart = minutes
-        store.customStart = minutes
-        if scheduleMode == .custom { applyScheduleIfNeeded() }
-    }
-
-    func setCustomEnd(_ minutes: Int) {
-        customEnd = minutes
-        store.customEnd = minutes
-        if scheduleMode == .custom { applyScheduleIfNeeded() }
-    }
-
-    func setLaunchAtLogin(_ on: Bool) {
-        applyLaunchAtLogin(on)
-    }
+        (scheduleMode, store.scheduleMode, store.automaticSchedule, permissionMessage) = (mode, mode, mode, nil)
+        if mode == .solar { prepareSolarCoordinate() }; applyScheduleIfNeeded()
+        scheduleMenuVisible = false }
+    func setCustomStart(_ minutes: Int) { (customStart, store.customStart) = (minutes, minutes)
+        if scheduleMode == .custom { applyScheduleIfNeeded() } }
+    func setCustomEnd(_ minutes: Int) { (customEnd, store.customEnd) = (minutes, minutes)
+        if scheduleMode == .custom { applyScheduleIfNeeded() } }
+    func setLaunchAtLogin(_ on: Bool) { applyLaunchAtLogin(on) }
 
     func selectOutput(_ item: OutputItem, on: Bool) {
-        guard let current = outputs.first(where: { $0.id == item.id }) else { return }
-        let target: OutputItem
-        if on {
-            guard !current.switchOn || current.failure != nil || current.operation == .disconnecting else { return }
-            target = current
-        } else {
-            guard current.switchOn,
-                  let fallback = outputs.first(where: { $0.kind == .mac && $0.id != current.id })
-                    ?? outputs.first(where: { $0.id != current.id }) else { return }
-            target = fallback
-        }
-        SwitchTrace.intent("audio")
-        beginAudioIntent(id: target.id)
-        headphoneRowRevisions[target.id, default: 0] += 1
-        let revision = audioIntentRevision
-        updateOutput(target.id) {
-            $0.wasOfflineAtRequest = target.isInPairedGroup
-            $0.operation = target.bluetoothAddress != nil && !target.connected ? .connecting : .switching
-        }
+        guard let current = outputs.first(where: { $0.id == item.id }), let target = outputTarget(current, on: on) else { return }
+        SwitchTrace.intent("audio"); beginAudioIntent(target)
+        defer { SwitchTrace.applied("audio-intent") }
         guard let address = target.bluetoothAddress else {
-            audioCommands.submit(AudioSelection(id: target.id, uid: target.audioUID ?? target.id))
-            SwitchTrace.applied("audio-intent")
-            return
-        }
-        // Connection may be slow. Keep it off the audio-selection queue so a
-        // later click on Mac speakers can take effect without waiting for it.
-        headphoneTask = Task { [weak self] in
+            audioCommands.submit(.init(id: target.id, uid: target.audioUID ?? target.id)); return }
+        let revision = audio.revision
+        audio.headphoneTask = Task { [weak self] in
             guard let self else { return }
-            // A previous explicit disconnect may still be finishing even if
-            // the latest snapshot says connected. Queue the new connect after it.
-            let needsConnection = !target.connected || self.headphoneConnections[AudioOutputInventory.addressKey(address)] != nil
-            if needsConnection { self.updateOutput(target.id) { $0.operation = .connecting } }
-            let connected = needsConnection ? await self.headphoneConnection(address, connected: true) : true
-            guard self.audioIntentRevision == revision, !Task.isCancelled else { return }
-            self.hardwareRevision += 1
-            guard connected else {
-                self.audioPreparationFailed(id: target.id, failure: .connection)
-                return
-            }
+            let needsConnection = !target.connected || audio.connections[AudioOutputInventory.addressKey(address)] != nil
+            if needsConnection { updateOutput(target.id) { $0.operation = .connecting } }
+            let connected = needsConnection ? await headphoneConnection(address, connected: true) : true
+            guard audio.revision == revision, !Task.isCancelled else { return }
+            hardware.revision += 1
+            guard connected else { audioPreparationFailed(id: target.id, failure: .connection)
+                return }
             self.updateOutput(target.id) { $0.connected = true; $0.operation = .waitingForOutput }
-            let deadline = Date().addingTimeInterval(self.services.audioReadyTimeout)
-            repeat {
+            let deadline = ContinuousClock.now + .seconds(self.services.audioReadyTimeout)
+            repeat { let deviceRevision = self.audio.deviceRevision
                 let available = await self.services.availableOutputs()
-                guard self.audioIntentRevision == revision, !Task.isCancelled else { return }
+                guard self.audio.revision == revision, !Task.isCancelled else { return }
                 if let endpoint = AudioOutputInventory.endpoint(for: address, in: available) {
                     self.updateOutput(target.id) { $0.audioUID = endpoint.uid; $0.operation = .switching }
-                    self.audioCommands.submit(AudioSelection(id: target.id, uid: endpoint.uid))
-                    self.headphoneTask = nil
-                    return
-                }
-                do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
-            } while Date() < deadline
-            guard self.audioIntentRevision == revision, !Task.isCancelled else { return }
-            self.audioPreparationFailed(id: target.id, failure: .routing)
-        }
-        SwitchTrace.applied("audio-intent")
-    }
-
-    private func beginAudioIntent(id: String) {
-        audioIntentRevision += 1
-        headphoneTask?.cancel()
-        headphoneTask = nil
-        hardwareRevision += 1
-        requestedAudio = id
-        var next = outputs
-        for index in next.indices {
-            next[index].pending = next[index].id == id || disconnectTasks[next[index].id] != nil
-            next[index].pendingSelection = next[index].id == id
-            if next[index].operation != .disconnecting { next[index].operation = nil }
-            if next[index].id == id { next[index].failed = false; next[index].failure = nil }
-        }
-        outputs = next
-    }
-
-    /// Serialize opposite connection intents for the same address. A superseded
-    /// route can finish connecting, but must never select its late audio output.
+                    self.audioCommands.submit(AudioSelection(id: target.id, uid: endpoint.uid)); self.audio.headphoneTask = nil
+                    return }
+                if deviceRevision == self.audio.deviceRevision, ContinuousClock.now < deadline {
+                    let nextCheck = min(deadline, ContinuousClock.now + self.services.audioReadyCheckInterval)
+                    let wait = Task { try await Task.sleep(until: nextCheck, clock: .continuous) }
+                    self.audio.endpointWait = wait
+                    await withTaskCancellationHandler { _ = await wait.result } onCancel: { wait.cancel() }
+                    guard self.audio.revision == revision, !Task.isCancelled else { return }
+                    self.audio.endpointWait = nil } } while ContinuousClock.now < deadline
+            guard self.audio.revision == revision, !Task.isCancelled else { return }
+            self.audioPreparationFailed(id: target.id, failure: .routing) } }
+    private func outputTarget(_ current: OutputItem, on: Bool) -> OutputItem? {
+        if on { return !current.switchOn || current.failure != nil || current.operation == .disconnecting ? current : nil }
+        guard current.switchOn else { return nil }
+        return outputs.first { $0.kind == .mac && $0.id != current.id } ?? outputs.first { $0.id != current.id } }
+    private func beginAudioIntent(_ target: OutputItem) { let id = target.id
+        audio.revision += 1; audio.headphoneTask?.cancel()
+        audio.headphoneTask = nil; audio.endpointWait?.cancel()
+        audio.endpointWait = nil; hardware.revision += 1
+        audio.requested = id; audio.rowRevisions[id, default: 0] += 1
+        updateOutputs { let selected = $0.id == id
+            ($0.pending, $0.pendingSelection) = (selected || audio.disconnects[$0.id] != nil, selected)
+            if selected { ($0.failed, $0.failure, $0.wasOfflineAtRequest) = (false, nil, target.isInPairedGroup)
+                $0.operation = target.bluetoothAddress != nil && !target.connected ? .connecting : .switching
+            } else if $0.operation != .disconnecting { $0.operation = nil } } }
     private func headphoneConnection(_ address: String, connected: Bool) async -> Bool {
         let key = AudioOutputInventory.addressKey(address)
-        if let job = headphoneConnections[key], job.connected == connected { return await job.task.value }
-        let previous = headphoneConnections[key]?.task
-        let id = UUID()
-        let task = Task { [services] in
-            if let previous { _ = await previous.value }
-            return await services.device(address, connected)
-        }
-        headphoneConnections[key] = (id, connected, task)
-        let ok = await task.value
-        if headphoneConnections[key]?.id == id { headphoneConnections.removeValue(forKey: key) }
-        return ok
-    }
-
-    func disconnectOutput(_ item: OutputItem) {
-        guard let current = outputs.first(where: { $0.id == item.id }),
+        if let job = audio.connections[key], job.connected == connected { return await job.task.value }
+        let previous = audio.connections[key]?.task; let id = UUID()
+        let task = Task { [services] in if let previous { _ = await previous.value }
+            return await services.device(address, connected) }
+        audio.connections[key] = (id, connected, task); let ok = await task.value
+        if audio.connections[key]?.id == id { audio.connections.removeValue(forKey: key) }; return ok }
+    func disconnectOutput(_ item: OutputItem) { guard let current = outputs.first(where: { $0.id == item.id }),
               let address = current.bluetoothAddress, current.connected, !current.pending else { return }
-        hardwareRevision += 1
-        headphoneRowRevisions[current.id, default: 0] += 1
-        let revision = headphoneRowRevisions[current.id]!
-        updateOutput(current.id) { $0.pending = true; $0.operation = .disconnecting; $0.failure = nil; $0.failed = false }
-        disconnectTasks[current.id] = Task { [weak self] in
-            guard let self else { return }
-            let ok = await self.headphoneConnection(address, connected: false)
-            self.hardwareRevision += 1
-            self.disconnectTasks.removeValue(forKey: current.id)
-            if self.headphoneRowRevisions[current.id] == revision {
-                self.updateOutput(current.id) {
-                    $0.pending = false; $0.operation = nil; $0.pendingSelection = nil
+        hardware.revision += 1; audio.rowRevisions[current.id, default: 0] += 1
+        let revision = audio.rowRevisions[current.id]!
+        updateOutput(current.id) { ($0.pending, $0.operation, $0.failure, $0.failed) = (true, .disconnecting, nil, false) }
+        audio.disconnects[current.id] = Task { [weak self] in guard let self else { return }
+            let ok = await headphoneConnection(address, connected: false); hardware.revision += 1
+            audio.disconnects.removeValue(forKey: current.id)
+            if audio.rowRevisions[current.id] == revision { updateOutput(current.id) {
+                    ($0.pending, $0.operation, $0.pendingSelection) = (false, nil, nil)
                     $0.failure = ok ? nil : .disconnection
-                    if ok { $0.connected = false; $0.isCurrent = false; $0.audioUID = nil; $0.battery = nil }
-                }
-            }
-            self.requestHardwareRefresh(includeBattery: false)
-        }
-    }
-
+                    if ok { ($0.connected, $0.isCurrent, $0.audioUID, $0.battery) = (false, false, nil, nil) } } }
+            self.requestHardwareRefresh(includeBattery: false) } }
     func activateOutput(_ item: OutputItem) {
-        if item.failure == .disconnection { disconnectOutput(item) }
-        else { selectOutput(item, on: true) }
-    }
-
-    private func audioPreparationFailed(id: String, failure: AudioRowFailure) {
-        hardwareRevision += 1
-        requestedAudio = nil
-        headphoneTask = nil
-        var next = outputs
-        for index in next.indices {
-            next[index].pending = disconnectTasks[next[index].id] != nil
-            next[index].pendingSelection = nil
-            if !next[index].pending { next[index].operation = nil }
-            if next[index].id == id { next[index].failure = failure }
-        }
-        outputs = next
-        requestHardwareRefresh(includeBattery: false)
-    }
-
+        if item.failure == .disconnection { disconnectOutput(item) } else { selectOutput(item, on: true) } }
+    private func audioPreparationFailed(id: String, failure: AudioRowFailure) { hardware.revision += 1
+        (audio.requested, audio.headphoneTask) = (nil, nil); finishAudioRows(id: id) { $0.failure = failure }
+        requestHardwareRefresh(includeBattery: false) }
+    private func updateOutputs(where matches: (OutputItem) -> Bool = { _ in true }, _ change: (inout OutputItem) -> Void) {
+        var next = outputs; for index in next.indices where matches(next[index]) { change(&next[index]) }
+        outputs = next }
     private func updateOutput(_ id: String, _ change: (inout OutputItem) -> Void) {
-        var next = outputs
-        if let index = next.firstIndex(where: { $0.id == id }) { change(&next[index]) }
-        outputs = next
-    }
-
-    private func audioCompleted(_ selection: AudioSelection, ok: Bool) {
-        guard requestedAudio == selection.id else { return }
-        hardwareRevision += 1
-        requestedAudio = nil
-        var next = outputs
-        for index in next.indices {
-            next[index].pending = disconnectTasks[next[index].id] != nil
-            next[index].pendingSelection = nil
-            if !next[index].pending { next[index].operation = nil }
-            if ok { next[index].isCurrent = next[index].id == selection.id }
-            if next[index].id == selection.id {
-                next[index].failed = !ok
-                next[index].failure = !ok && next[index].bluetoothAddress != nil ? .routing : nil
-            }
-        }
-        outputs = next
-        if ok, next.contains(where: { $0.id == selection.id && $0.bluetoothAddress != nil }) {
-            store.recentHeadphoneID = selection.id
-            audioState.recentHeadphoneID = selection.id
-        }
-        requestHardwareRefresh(includeBattery: false)
-        SwitchTrace.applied("audio-result")
-    }
-
+        updateOutputs(where: { $0.id == id }, change) }
+    private func finishAudioRows(id: String, routed: Bool = false, _ updateTarget: (inout OutputItem) -> Void) {
+        updateOutputs { ($0.pending, $0.pendingSelection) = (audio.disconnects[$0.id] != nil, nil)
+            if !$0.pending { $0.operation = nil }; if routed { $0.isCurrent = $0.id == id }
+            if $0.id == id { updateTarget(&$0) } } }
+    private func audioCompleted(_ selection: AudioSelection, ok: Bool) { guard audio.requested == selection.id else { return }
+        hardware.revision += 1; audio.requested = nil
+        finishAudioRows(id: selection.id, routed: ok) {
+            ($0.failed, $0.failure) = (!ok, !ok && $0.bluetoothAddress != nil ? .routing : nil) }
+        if ok, outputs.contains(where: { $0.id == selection.id && $0.bluetoothAddress != nil }) {
+            (store.recentHeadphoneID, audioState.recentHeadphoneID) = (selection.id, selection.id) }
+        requestHardwareRefresh(includeBattery: false); SwitchTrace.applied("audio-result") }
     func toggleDevice(_ item: DeviceItem, on: Bool) {
         guard let current = inputs.first(where: { $0.address == item.address }), current.switchOn != on else { return }
-        SwitchTrace.intent("bluetooth")
-        hardwareRevision += 1
+        SwitchTrace.intent("bluetooth"); hardware.revision += 1
         update(address: item.address) { device in
-            device.pending = true
-            device.pendingConnection = on
-            device.failed = false
-        }
-        let address = item.address
-        if deviceCommands[address] == nil {
-            deviceCommands[address] = LatestRequest<Bool>(
+            (device.pending, device.pendingConnection, device.failed) = (true, on, false) }
+        let address = item.address; if deviceCommands[address] == nil { deviceCommands[address] = LatestRequest<Bool>(
                 operation: { [services] connected in
-                    await SwitchTrace.operation("bluetooth") { await services.device(address, connected) }
-                },
-                completion: { [weak self] connected, ok in
-                    guard let self else { return }
-                    self.hardwareRevision += 1
-                    self.update(address: address) { device in
-                        device.pending = false
-                        device.pendingConnection = nil
-                        device.failed = !ok
-                        if ok { device.connected = connected }
-                    }
-                    self.requestHardwareRefresh(includeBattery: self.panelVisible)
-                    SwitchTrace.applied("bluetooth-result")
-                }
-            )
-        }
-        deviceCommands[address]?.submit(on)
-        SwitchTrace.applied("bluetooth-intent")
-    }
-
-    func lockScreen() {
-        guard !screenLockState.pending else { return }
-        screenLockState.pending = true
-        screenLockState.message = nil
-        var performed = false
-        let action = { [weak self] in
-            guard let self, !performed else { return }
-            performed = true
-            defer { self.screenLockState.pending = false }
-            do { try self.screenLockAction() }
-            catch {
-                self.screenLockState.message = "锁屏失败：\(error.localizedDescription)"
-                self.presentPanel?()
-            }
-        }
-        if let dismissPanel { dismissPanel(action) } else { action() }
-    }
-
-    func openSettings() {
-        if let dismissPanel { dismissPanel { SettingsWindow.show(model: self) } }
-        else { SettingsWindow.show(model: self) }
-    }
-
-    func openPermissions() {
-        settingsState.selectedTab = .permissions
-        openSettings()
-    }
-
-    private func prepareSolarCoordinate() {
-        if store.latitude != nil, store.longitude != nil, !store.locationIsEstimate { return }
+                    await SwitchTrace.operation("bluetooth") { await services.device(address, connected) } },
+                completion: { [weak self] connected, ok in guard let self else { return }
+                    hardware.revision += 1; update(address: address) { device in
+                        (device.pending, device.pendingConnection, device.failed) = (false, nil, !ok)
+                        if ok { device.connected = connected } }
+                    self.requestHardwareRefresh(includeBattery: self.panelVisible); SwitchTrace.applied("bluetooth-result") }) }
+        deviceCommands[address]?.submit(on); SwitchTrace.applied("bluetooth-intent") }
+    func toggleKeepAwake() { keepAwake.toggle(defaultDuration: .indefinite) }
+    func startKeepAwake(_ duration: KeepAwakeDuration) { keepAwake.start(duration: duration) }
+    func stopKeepAwake() { keepAwake.stop() }
+    @discardableResult
+    func setHotKey(_ combo: HotKeyCombo?, for action: HotKeyAction) -> Bool { let ok = hotKeys.set(combo, for: action)
+        (settingsState.hotKeys, store.hotKeys) = (hotKeys.assignments, hotKeys.assignments); return ok }
+    func suspendHotKeys(_ suspended: Bool) { hotKeys.setSuspended(suspended) }
+    func setOutputVolume(_ scalar: Float) { guard var volume = audioState.volume, volume.canAdjustVolume else { return }
+        let clamped = max(0, min(1, scalar)); var command = volumeCommand(for: volume.deviceUID)
+        (command.scalar, volume.volume) = (clamped, clamped)
+        if clamped > 0, volume.muted, volume.canMute { (volume.muted, command.muted) = (false, false) }
+        submitVolume(command, optimisticState: volume) }
+    func toggleOutputMute() { guard var volume = audioState.volume, volume.canMute else { return }
+        var command = volumeCommand(for: volume.deviceUID); volume.muted.toggle()
+        command.muted = volume.muted; submitVolume(command, optimisticState: volume) }
+    private func volumeCommand(for uid: String) -> VolumeCommand {
+        if let pending = audio.volume, pending.deviceUID == uid { return pending }; return VolumeCommand(deviceUID: uid) }
+    private func submitVolume(_ command: VolumeCommand, optimisticState: OutputVolumeState) { audio.volumeRevision += 1
+        (audio.volume, audioState.volume) = (command, optimisticState); volumeCommands.submit(command) }
+    func selectAudioInput(_ input: ListedInput) { if audioState.lockedInputUID != nil {
+            setLockedAudioInput(uid: input.uid, name: input.name); return }
+        resetInputLockBackoff(); audioState.audioInputs = audioState.audioInputs.map {
+            .init(uid: $0.uid, name: $0.name, transport: $0.transport, isCurrent: $0.uid == input.uid) }
+        submitInput(input.uid, automatic: false) }
+    func toggleLockCurrentAudioInput() { if audioState.lockedInputUID != nil { setLockedAudioInput(uid: nil, name: nil); return }
+        guard let current = audioState.audioInputs.first(where: \.isCurrent) ?? audioState.audioInputs.first else { return }
+        setLockedAudioInput(uid: current.uid, name: current.name) }
+    func setLockedAudioInput(uid: String?, name: String?) {
+        (audioState.lockedInputUID, audioState.lockedInputName, store.lockedInputUID) = (uid, name, uid)
+        store.lockedInputName = name; resetInputLockBackoff()
+        if let uid, audioState.audioInputs.contains(where: { $0.uid == uid && !$0.isCurrent }) {
+            submitInput(uid, automatic: false) } }
+    private func submitInput(_ uid: String, automatic: Bool) { audio.inputRevision += 1
+        audio.inputPending = true; inputCommands.submit(InputSelection(uid: uid, automatic: automatic)) }
+    private func resetInputLockBackoff() { audio.lockCooldown?.cancel()
+        (audio.lockCooldown, audio.lockStart, audio.lockAttempts, audio.lockFailures) = (nil, nil, 0, 0)
+        audioState.inputLockPaused = false }
+    private func enforceInputLock(_ device: ListedInput) { let now = ContinuousClock.now
+        if let start = audio.lockStart, now >= start.advanced(by: .seconds(10)) { resetInputLockBackoff() }
+        if device.isCurrent { (audio.lockFailures, audioState.inputLockPaused) = (0, false); return }
+        let start = audio.lockStart ?? now; audio.lockStart = start
+        if audio.lockAttempts < 3 && audio.lockFailures < 2 { audio.lockAttempts += 1
+            submitInput(device.uid, automatic: true) } else { audioState.inputLockPaused = true
+            guard audio.lockCooldown == nil else { return }
+            audio.lockCooldown = Task { [weak self] in try? await Task.sleep(until: start + .seconds(10), clock: .continuous)
+                guard !Task.isCancelled, let self else { return }; resetInputLockBackoff()
+                requestHardwareRefresh(includeBattery: false) } } }
+    func setShowAllAudioOutputs(_ on: Bool) { guard settingsState.showAllAudioOutputs != on else { return }
+        (settingsState.showAllAudioOutputs, store.showAllAudioOutputs) = (on, on); hardware.revision += 1
+        requestHardwareRefresh(includeBattery: false) }
+    func lockScreen() { guard !screenLockState.pending else { return }
+        (screenLockState.pending, screenLockState.message) = (true, nil); var performed = false
+        let action = { [weak self] in guard let self, !performed else { return }
+            performed = true; defer { screenLockState.pending = false }
+            do { try screenLockAction() }
+            catch { screenLockState.message = "锁屏失败：\(error.localizedDescription)"
+                presentPanel?() } }
+        afterPanelDismissal(action) }
+    func openSettings() { afterPanelDismissal { SettingsWindow.show(model: self) } }
+    private func afterPanelDismissal(_ action: @escaping () -> Void) {
+        if let dismissPanel { dismissPanel(action) } else { action() } }
+    func openPermissions() { settingsState.selectedTab = .permissions; openSettings() }
+    private func prepareSolarCoordinate() { if store.latitude != nil, store.longitude != nil, !store.locationIsEstimate { return }
         if store.didAskLocation, store.latitude != nil, !locationFetcher.isAuthorized { return }
-        guard !solarLocationPending else { return }
-        solarLocationPending = true
-        store.didAskLocation = true
-        locationFetcher.request { [weak self] location in
-            Task { @MainActor in
-                guard let self else { return }
-                self.solarLocationPending = false
-                if let location {
-                    self.store.latitude = location.coordinate.latitude
-                    self.store.longitude = location.coordinate.longitude
-                    self.store.locationIsEstimate = false
-                } else {
-                    let estimate = TimeZoneEstimate.coordinate()
-                    self.store.latitude = estimate.latitude
-                    self.store.longitude = estimate.longitude
-                    self.store.locationIsEstimate = true
-                }
-                self.applyScheduleIfNeeded()
-            }
-        }
-    }
-
+        guard !solarLocationPending else { return }; (solarLocationPending, store.didAskLocation) = (true, true)
+        locationFetcher.request { [weak self] location in Task { @MainActor [weak self] in
+                guard let self else { return }; solarLocationPending = false
+                let place = location.map { ($0.coordinate.latitude, $0.coordinate.longitude) } ?? TimeZoneEstimate.coordinate()
+                (store.latitude, store.longitude, store.locationIsEstimate) = (place.0, place.1, location == nil)
+                applyScheduleIfNeeded() } } }
     private func coordinate() -> (Double, Double) {
-        if let latitude = store.latitude, let longitude = store.longitude {
-            return (latitude, longitude)
-        }
-        return TimeZoneEstimate.coordinate()
-    }
-
-    private func applyScheduleIfNeeded() {
-        guard scheduleMode != .off else { return }
-        let place = coordinate()
-        let shouldBeDark = Solar.isDark(
-            at: Date(),
-            mode: scheduleMode,
-            customStart: customStart,
-            customEnd: customEnd,
-            latitude: place.0,
-            longitude: place.1,
-            timeZone: .current
-        )
-        guard appearanceState.requested != shouldBeDark else { return }
-        guard appearanceState.requested != nil || shouldBeDark != isDark else { return }
+        if let latitude = store.latitude, let longitude = store.longitude { return (latitude, longitude) }
+        return TimeZoneEstimate.coordinate() }
+    private func applyScheduleIfNeeded() { guard scheduleMode != .off else { return }
+        let place = coordinate(); let shouldBeDark = Solar.isDark(
+            at: Date(), mode: scheduleMode, customStart: customStart, customEnd: customEnd, latitude: place.0, longitude: place.1,
+            timeZone: .current)
+        guard appearanceState.requested != shouldBeDark, appearanceState.requested != nil || shouldBeDark != isDark else { return }
         appearanceState.requested = shouldBeDark
-        appearanceCommands.submit(AppearanceIntent(dark: shouldBeDark, fromUser: false))
-    }
-
-    private func armScheduleTimer() {
-        scheduleTimer?.invalidate()
+        appearanceCommands.submit(AppearanceIntent(dark: shouldBeDark, fromUser: false)) }
+    private func armScheduleTimer() { scheduleTimer?.invalidate()
         let delay = 60 - (Int(Date().timeIntervalSince1970) % 60)
         scheduleTimer = Timer.scheduledTimer(withTimeInterval: TimeInterval(max(delay, 1)), repeats: false) { [weak self] _ in
-            Task { @MainActor in
-                self?.applyScheduleIfNeeded()
+            Task { @MainActor in self?.applyScheduleIfNeeded()
                 self?.scheduleTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
-                    Task { @MainActor in self?.applyScheduleIfNeeded() }
-                }
-            }
-        }
-    }
+                    Task { @MainActor in self?.applyScheduleIfNeeded() } } } } }
 
     func requestHardwareRefresh(includeBattery: Bool) {
-        hardwareDirty = true
-        hardwareWantsBattery = hardwareWantsBattery || includeBattery
-        guard hardwareTask == nil else { return }
-        hardwareTask = Task { [weak self] in
-            // A short coalescing window absorbs command completion + system
-            // notification bursts. Presentation updates are already immediate.
-            try? await Task.sleep(for: .milliseconds(30))
+        (hardware.dirty, hardware.wantsBattery) = (true, hardware.wantsBattery || includeBattery)
+        guard hardware.task == nil else { return }
+        hardware.task = Task { [weak self] in
+            await Task.yield()
             guard let self else { return }
-            while self.hardwareDirty {
-                self.hardwareDirty = false
-                let battery = self.hardwareWantsBattery
-                self.hardwareWantsBattery = false
-                let revision = self.hardwareRevision
-                let snapshot = await SwitchTrace.operation("hardware-refresh") { await self.services.snapshot(battery) }
-                if revision == self.hardwareRevision {
-                    self.applyHardwareSnapshot(snapshot)
-                } else {
-                    self.hardwareDirty = true
-                    self.hardwareWantsBattery = self.hardwareWantsBattery || battery
-                }
-            }
-            self.hardwareTask = nil
-        }
-    }
-
-    func finishHardwareRefresh() async { await hardwareTask?.value }
-
-    private func applyHardwareSnapshot(_ snapshot: HardwareSnapshot) {
-        let start = DispatchTime.now().uptimeNanoseconds
-        defer { SwitchTrace.duration("hardware-apply", since: start) }
-        pairedNames = snapshot.devices.map { ($0.address, $0.name) }
-        hardwareBatteries = snapshot.batteries
-        let inventory = AudioOutputInventory.items(snapshot)
-        if audioState.recentHeadphoneID == nil,
+            while hardware.dirty {
+                hardware.dirty = false
+                let battery = hardware.wantsBattery; hardware.wantsBattery = false
+                let includeHidden = settingsState.showAllAudioOutputs; let revision = hardware.revision
+                let volumeReadRevision = audio.volume == nil ? audio.volumeRevision : nil
+                let inputReadRevision = audio.inputPending ? nil : audio.inputRevision
+                let snapshot = await SwitchTrace.operation("hardware-refresh") {
+                    if let snapshotWithHiddenAudio = services.snapshotWithHiddenAudio {
+                        return await snapshotWithHiddenAudio(battery, includeHidden) }
+                    return await services.snapshot(battery) }
+                if revision == hardware.revision {
+                    applyHardwareSnapshot(snapshot, acceptVolume: volumeReadRevision == audio.volumeRevision,
+                                               acceptInputs: inputReadRevision == audio.inputRevision)
+                } else { (hardware.dirty, hardware.wantsBattery) = (true, hardware.wantsBattery || battery) }
+                if hardware.dirty { try? await Task.sleep(for: .milliseconds(5)) } }
+            self.hardware.task = nil } }
+    func finishHardwareRefresh() async { await hardware.task?.value }
+    private func applyHardwareSnapshot(_ snapshot: HardwareSnapshot, acceptVolume: Bool, acceptInputs: Bool) {
+        let start = DispatchTime.now().uptimeNanoseconds; defer { SwitchTrace.duration("hardware-apply", since: start) }
+        hardware.pairedNames = snapshot.devices.map { ($0.address, $0.name) }; hardware.batteries = snapshot.batteries
+        let inventory = AudioOutputInventory.items(snapshot); if audioState.recentHeadphoneID == nil,
            let active = inventory.first(where: { $0.isCurrent && $0.bluetoothAddress != nil }) {
-            audioState.recentHeadphoneID = active.id
-            store.recentHeadphoneID = active.id
-        }
+            (audioState.recentHeadphoneID, store.recentHeadphoneID) = (active.id, active.id) }
         let audioAddresses = Set(inventory.compactMap(\.bluetoothAddress).map(AudioOutputInventory.addressKey))
         let previousInputs = Dictionary(uniqueKeysWithValues: inputs.map { ($0.address, $0) })
-        let nextInputs = snapshot.devices.filter { !audioAddresses.contains(AudioOutputInventory.addressKey($0.address)) }.map { device in
+        let nextDevices = snapshot.devices.filter { !audioAddresses.contains(AudioOutputInventory.addressKey($0.address)) }
+        let nextInputs = nextDevices.map { device in
             let prior = previousInputs[device.address]
             return DeviceItem(address: device.address, name: device.name, kind: device.kind,
                 connected: device.connected, pending: prior?.pending ?? false,
@@ -1238,165 +709,91 @@ struct DeviceItem: Identifiable, Equatable {
                 pendingConnection: prior?.pendingConnection)
         }.sorted(by: sortDevices)
         inputs = StableRows.ordered(nextInputs, previous: inputs, preserve: panelVisible)
-        if bluetoothStarted { bluetooth.watchDevices(addresses: snapshot.devices.map(\.address)) }
+        if hardware.bluetoothStarted { bluetooth.watchDevices(addresses: snapshot.devices.map(\.address)) }
         let previousOutputs = Dictionary(uniqueKeysWithValues: outputs.map { ($0.id, $0) })
-        let nextOutputs = inventory.map { item in
-            var next = item
-            let prior = previousOutputs[item.id]
-            next.pending = requestedAudio == item.id || disconnectTasks[item.id] != nil
+        let nextOutputs = inventory.map { item in var next = item
+            let prior = previousOutputs[item.id]; next.pending = audio.requested == item.id || audio.disconnects[item.id] != nil
             next.operation = next.pending ? prior?.operation : nil
             next.wasOfflineAtRequest = next.pending && prior?.wasOfflineAtRequest == true
-            next.pendingSelection = requestedAudio.map { $0 == item.id }
+            next.pendingSelection = audio.requested.map { $0 == item.id }
             next.failed = !item.isCurrent && prior?.failed == true
-            if let failure = prior?.failure {
-                let resolved = (failure == .connection && item.connected) ||
+            if let failure = prior?.failure { let resolved = (failure == .connection && item.connected) ||
                     (failure == .routing && item.isCurrent) ||
                     (failure == .disconnection && !item.connected)
-                next.failure = resolved ? nil : failure
-            }
+                next.failure = resolved ? nil : failure }
             if item.kind == .bluetooth && item.connected {
-                next.battery = batteryLabel(name: item.name, address: item.bluetoothAddress)
-            }
+                next.battery = batteryLabel(name: item.name, address: item.bluetoothAddress) }
             return next
         }.sorted(by: sortOutputs)
         outputs = StableRows.ordered(nextOutputs, previous: outputs, preserve: panelVisible)
-        SwitchTrace.applied("hardware-snapshot")
-    }
-
-    private func applyKnownBatteries() {
-        var nextInputs = inputs
+        if acceptVolume, audioState.volume != snapshot.volume { audioState.volume = snapshot.volume }
+        if acceptInputs { let lockedUID = audioState.lockedInputUID
+            let wasPresent = audioState.audioInputs.contains { $0.uid == lockedUID }
+            let lockedDevice = snapshot.inputs.first { $0.uid == lockedUID }
+            if wasPresent != (lockedDevice != nil) { resetInputLockBackoff() }
+            if audioState.audioInputs != snapshot.inputs { audioState.audioInputs = snapshot.inputs }
+            if let lockedDevice { if audioState.lockedInputName != lockedDevice.name {
+                    (audioState.lockedInputName, store.lockedInputName) = (lockedDevice.name, lockedDevice.name) }
+                enforceInputLock(lockedDevice) } }
+        SwitchTrace.applied("hardware-snapshot") }
+    private func applyKnownBatteries() { var nextInputs = inputs
         for index in nextInputs.indices {
             if let label = batteryLabel(name: nextInputs[index].name, address: nextInputs[index].address) {
-                nextInputs[index].battery = label
-            }
-        }
-        inputs = nextInputs
-        var nextOutputs = outputs
-        for index in nextOutputs.indices where nextOutputs[index].kind == .bluetooth && nextOutputs[index].connected {
-            if let label = batteryLabel(name: nextOutputs[index].name, address: nextOutputs[index].bluetoothAddress) { nextOutputs[index].battery = label }
-        }
-        outputs = nextOutputs
-    }
-
+                nextInputs[index].battery = label } }
+        inputs = nextInputs; updateOutputs(where: { $0.kind == .bluetooth && $0.connected }) {
+            if let label = batteryLabel(name: $0.name, address: $0.bluetoothAddress) { $0.battery = label } } }
     private func sortOutputs(_ lhs: OutputItem, _ rhs: OutputItem) -> Bool {
         if lhs.isCurrent != rhs.isCurrent { return lhs.isCurrent && !rhs.isCurrent }
         if lhs.kindRank != rhs.kindRank { return lhs.kindRank < rhs.kindRank }
-        return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
-    }
-
-    private func batteryLabel(name: String, address: String?) -> String? {
-        if let address {
-            if let label = hardwareBatteries[address] { return label }
-            // A BLE name is only a safe fallback when it identifies one device.
-            guard pairedNames.filter({ namesMatch($0.name, name) }).count == 1 else { return nil }
-            return ble.level(named: name)
-        }
-        if let match = pairedNames.first(where: { namesMatch($0.name, name) }),
-           let label = hardwareBatteries[match.address] {
-            return label
-        }
-        if let label = ble.level(named: name) { return label }
-        if let match = pairedNames.first(where: { namesMatch($0.name, name) }),
-           let label = ble.level(named: match.name) {
-            return label
-        }
-        return nil
-    }
-
+        return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending }
+    private func batteryLabel(name: String, address: String?) -> String? { if let address {
+            if let label = hardware.batteries[address] { return label }
+            guard hardware.pairedNames.lazy.filter({ self.namesMatch($0.name, name) }).prefix(2).count == 1 else { return nil }
+            return ble.level(named: name) }
+        let match = hardware.pairedNames.first { namesMatch($0.name, name) }
+        return match.flatMap { hardware.batteries[$0.address] } ?? ble.level(named: name)
+            ?? match.flatMap { ble.level(named: $0.name) } }
     private func namesMatch(_ lhs: String, _ rhs: String) -> Bool {
-        let left = lhs.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
-        let right = rhs.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
-        return left == right || left.contains(right) || right.contains(left)
-    }
-
+        let options: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
+        let left = lhs.folding(options: options, locale: .current), right = rhs.folding(options: options, locale: .current)
+        return left == right || left.contains(right) || right.contains(left) }
     private func sortDevices(_ lhs: DeviceItem, _ rhs: DeviceItem) -> Bool {
         if lhs.connected != rhs.connected { return lhs.connected && !rhs.connected }
-        return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
-    }
-
+        return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending }
     private func update(address: String, _ change: (inout DeviceItem) -> Void) {
-        if let index = inputs.firstIndex(where: { $0.address == address }) {
-            change(&inputs[index])
-        }
-    }
-
+        if let index = inputs.firstIndex(where: { $0.address == address }) { change(&inputs[index]) } }
     private func applyLaunchAtLogin(_ on: Bool) {
-        do {
-            try loginItem.setEnabled(on)
-            launchAtLogin = on
-        } catch {
-            launchAtLogin = loginItem.enabled
-        }
-        store.launchAtLogin = launchAtLogin
-    }
-
+        do { try loginItem.setEnabled(on); launchAtLogin = on } catch { launchAtLogin = loginItem.enabled }
+        store.launchAtLogin = launchAtLogin }
 }
-
 @MainActor protocol LoginItemManaging {
     var enabled: Bool { get }
     func setEnabled(_ on: Bool) throws
 }
-
 struct NativeLoginItemManager: LoginItemManaging {
     var enabled: Bool { SMAppService.mainApp.status == .enabled }
-    func setEnabled(_ on: Bool) throws {
-        if on {
-            if !enabled { try SMAppService.mainApp.register() }
-        } else if enabled {
-            try SMAppService.mainApp.unregister()
-        }
-    }
+    func setEnabled(_ on: Bool) throws { guard on != enabled else { return }
+        if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() } }
 }
-
 @MainActor protocol SolarLocationFetching {
     var isAuthorized: Bool { get }
     func request(_ completion: @escaping (CLLocation?) -> Void)
 }
-
 final class LocationFetcher: NSObject, @MainActor CLLocationManagerDelegate, SolarLocationFetching {
     private let manager = CLLocationManager()
     private var completion: ((CLLocation?) -> Void)?
-
-    var isAuthorized: Bool {
-        manager.authorizationStatus == .authorized || manager.authorizationStatus == .authorizedAlways
-    }
-
-    func request(_ completion: @escaping (CLLocation?) -> Void) {
-        NSApp.activate()
-        self.completion = completion
-        manager.delegate = self
-        switch manager.authorizationStatus {
-        case .authorized, .authorizedAlways:
-            manager.requestLocation()
-        case .notDetermined:
-            manager.requestWhenInUseAuthorization()
-        default:
-            finish(nil)
-        }
-    }
-
-    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
-        switch manager.authorizationStatus {
-        case .authorized, .authorizedAlways:
-            manager.requestLocation()
-        case .denied, .restricted:
-            finish(nil)
-        default:
-            break
-        }
-    }
-
-    func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        finish(locations.last)
-    }
-
-    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
-        finish(nil)
-    }
-
-    private func finish(_ location: CLLocation?) {
-        let completion = completion
-        self.completion = nil
-        completion?(location)
-    }
+    var isAuthorized: Bool { manager.authorizationStatus == .authorized || manager.authorizationStatus == .authorizedAlways }
+    func request(_ completion: @escaping (CLLocation?) -> Void) { NSApp.activate()
+        (self.completion, manager.delegate) = (completion, self); switch manager.authorizationStatus {
+        case .authorized, .authorizedAlways: manager.requestLocation()
+        case .notDetermined: manager.requestWhenInUseAuthorization()
+        default: finish(nil) } }
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) { switch manager.authorizationStatus {
+        case .authorized, .authorizedAlways: manager.requestLocation()
+        case .denied, .restricted: finish(nil)
+        default: break } }
+    func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) { finish(locations.last) }
+    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) { finish(nil) }
+    private func finish(_ location: CLLocation?) { let completion = completion
+        self.completion = nil; completion?(location) }
 }

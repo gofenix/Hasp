@@ -157,9 +157,7 @@ unchanged snapshots, and isolation between audio and appearance updates.
 
 
 ```sh
-xcrun swiftc -swift-version 6 -strict-concurrency=complete -parse-as-library Hasp/Solar.swift Hasp/DeviceClassifier.swift \
-  HaspTests/main.swift -o /tmp/hasp-tests
-/tmp/hasp-tests
+python3 scripts/test-local.py --suite main
 ```
 
 These tests cover appearance schedule boundaries, solar calculations and device
@@ -170,26 +168,20 @@ the detached scan used when folding. Run it on a logged-in Mac with an
 input-source menu-bar item and Accessibility permission for the test host:
 
 ```sh
-xcrun swiftc -swift-version 6 -strict-concurrency=complete -parse-as-library Hasp/MenuBarFold.swift Hasp/PreferenceStore.swift Hasp/AudioOutputService.swift \
-  HaspTests/MenuBarCensusBackgroundTests.swift -o /tmp/hasp-census-tests
-/tmp/hasp-census-tests
+python3 scripts/test-local.py --suite MenuBarCensusBackgroundTests
 ```
 
 Menu lifetime tests need no GUI interaction or Accessibility permission:
 
 ```sh
-xcrun swiftc -swift-version 6 -strict-concurrency=complete -parse-as-library Hasp/NativeMenuSessionState.swift \
-  HaspTests/NativeMenuSessionTests.swift -o /tmp/hasp-menu-tests
-/tmp/hasp-menu-tests
+python3 scripts/test-local.py --suite NativeMenuSessionTests
 ```
 
 Preference batch tests use a temporary preference domain and only read the real
 Control Center domain for timing; they do not hide or reveal the user's bar:
 
 ```sh
-xcrun swiftc -swift-version 6 -strict-concurrency=complete -parse-as-library Hasp/PreferenceStore.swift \
-  HaspTests/PreferenceStoreTests.swift -o /tmp/hasp-preference-tests
-/tmp/hasp-preference-tests
+python3 scripts/test-local.py --suite PreferenceStoreTests
 ```
 
 Bluetooth catalog tests intentionally hold a worker query open and verify that
@@ -197,9 +189,7 @@ the main queue stays responsive, duplicate queries coalesce, and cached results
 arrive on the main queue. No devices are connected or disconnected:
 
 ```sh
-xcrun swiftc -swift-version 6 -strict-concurrency=complete -parse-as-library Hasp/DeviceClassifier.swift Hasp/SystemBluetoothCatalog.swift \
-  HaspTests/BackgroundBluetoothCatalogTests.swift -o build/bluetooth-catalog-tests
-build/bluetooth-catalog-tests
+python3 scripts/test-local.py --suite BackgroundBluetoothCatalogTests
 ```
 
 Device presentation tests cover pending disconnect state, rollback on failures,
@@ -229,9 +219,7 @@ that the popover material and its SwiftUI content stay in the same appearance.
 The test shows no windows and does not change the system theme:
 
 ```sh
-xcrun swiftc -swift-version 6 -strict-concurrency=complete -parse-as-library Hasp/PanelAppearance.swift HaspTests/PanelAppearanceTests.swift \
-  -o build/panel-appearance-tests
-build/panel-appearance-tests
+python3 scripts/test-local.py --suite PanelAppearanceTests
 ```
 
 Selecting a folded entry now closes Hasp and invokes that status item's native
