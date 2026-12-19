@@ -42,14 +42,14 @@ struct PanelView: View {
         }
     }
     private var footer: some View { Button { model.openSettings() } label: {
-            VStack(spacing: 0) {
-                Divider().opacity(0.55).padding(.bottom, 6)
-                PanelRow(height: PanelLayout.footerHeight) {
-                    PanelIcon(symbol: "gearshape"); Text("设置").foregroundStyle(Color(nsColor: .labelColor))
-                    Spacer(minLength: 0)
-                    Text("⌘,").font(.system(size: 11)).foregroundStyle(.tertiary).accessibilityHidden(true)
-                }
-            }
+            PanelRow(height: PanelLayout.footerHeight) {
+                PanelIcon(symbol: "gearshape"); Text("设置").foregroundStyle(Color(nsColor: .labelColor))
+                Spacer(minLength: 0)
+                Text("⌘,").font(.system(size: 11, design: .monospaced)).foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                    .accessibilityHidden(true)
+                Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(Color(nsColor: .secondaryLabelColor)).padding(.trailing, 10)
+            }.glassEffect(.clear.interactive(), in: .rect(cornerRadius: 12))
         }.buttonStyle(.plain).accessibilityLabel("设置") } }
 private struct PanelSection<Content: View>: View {
     var title: String

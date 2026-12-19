@@ -223,8 +223,8 @@ struct SoundOutputRow: View {
                             .disabled(item.pending)
                     }.help("\(item.name)的连接操作").accessibilityLabel("\(item.name)的连接操作") } }
         .background {
-            if item.isCurrent { PanelSurface(radius: 8, elevated: true) }
-            else if hovered && !item.pending { RoundedRectangle(cornerRadius: 8).fill(.primary.opacity(0.05)) }
+            if item.isCurrent { PanelSurface(radius: 10, elevated: true) }
+            else if hovered && !item.pending { RoundedRectangle(cornerRadius: 10).fill(.primary.opacity(0.05)) }
         }
         .onHover { hovered = $0 }
         .contextMenu { if canDisconnect { Button("断开蓝牙连接", action: onDisconnect).disabled(item.pending) } } } }
@@ -328,8 +328,8 @@ struct PanelModule<Content: View>: View {
 
     var body: some View {
         content().frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 10).padding(.vertical, 10)
-            .background { PanelSurface(radius: 12) }
+            .padding(.horizontal, 10).padding(.vertical, 9)
+            .background { PanelSurface(radius: 14) }
     }
 }
 private struct PanelSurface: View {
@@ -340,11 +340,11 @@ private struct PanelSurface: View {
     var body: some View {
         let dark = colorScheme == .dark
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        let rim: [Color] = dark ? [.white.opacity(0.16), .white.opacity(0.04), .white.opacity(0.02)]
-                                : [.white.opacity(0.50), .white.opacity(0.22), .black.opacity(0.05)]
-        // Restrained glass: lower fill, no drop shadow; elevated selection stays a light lift only.
-        shape.fill(.white.opacity(dark ? (elevated ? 0.10 : 0.055) : (elevated ? 0.26 : 0.28)))
+        let rim: [Color] = dark ? [.white.opacity(0.20), .white.opacity(0.05), .white.opacity(0.02)]
+                                : [.white.opacity(0.90), .white.opacity(0.35), .black.opacity(0.06)]
+        shape.fill(.white.opacity(dark ? (elevated ? 0.11 : 0.065) : (elevated ? 0.72 : 0.46)))
             .overlay { shape.strokeBorder(LinearGradient(colors: rim, startPoint: .top, endPoint: .bottom), lineWidth: 0.5) }
+            .shadow(color: .black.opacity(dark ? 0 : 0.04), radius: 3, y: 1)
             .allowsHitTesting(false)
     }
 }
