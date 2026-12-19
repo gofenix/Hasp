@@ -87,7 +87,7 @@ final class HardwareReader: @unchecked Sendable {
     private let audioQueue = DispatchQueue(label: "app.hasp.hardware-audio", qos: .userInitiated),
                 deviceQueue = DispatchQueue(label: "app.hasp.hardware-devices", qos: .userInitiated)
     private let bluetooth: BluetoothService
-    private var batteries: [String: String] = [:], batteryReadAt = Date.distantPast
+    private var batteries: [String: String] = [:]
     private var authorization: (allowed: Bool, expires: ContinuousClock.Instant)?
     init(bluetooth: BluetoothService) { self.bluetooth = bluetooth }
     func read(includeBattery: Bool, includeHiddenAudio: Bool = false) async -> HardwareSnapshot {
@@ -102,11 +102,11 @@ final class HardwareReader: @unchecked Sendable {
         guard authorization?.allowed == true else { return ([], [:], false) }; var needsCatalog = false
         let devices = bluetooth.pairedDevices { needsCatalog = true }.map {
             PairedDevice(address: $0.address, name: $0.name, kind: $0.kind, connected: $0.connected) }
-        if includeBattery && Date().timeIntervalSince(batteryReadAt) >= 10 {
+        // Always re-walk IOKit when battery is requested. A 10s cache left the panel stuck on first readings.
+        if includeBattery {
             let connected = devices.filter(\.connected).map { ($0.address, SystemBluetoothCatalog.normalize($0.address)) }
             let levels = BatteryReader.allLevels(addresses: Set(connected.map { $0.1 })); batteries.removeAll()
-            for (address, key) in connected { batteries[address] = levels[key]?.subtitle }
-            batteryReadAt = Date() }
+            for (address, key) in connected { batteries[address] = levels[key]?.subtitle } }
         return (devices, batteries, needsCatalog) } }
 struct AppearanceIntent: Equatable, Sendable { var dark: Bool, fromUser: Bool, rollback: ScheduleMode? = nil }
 struct VolumeCommand: Equatable, Sendable { let deviceUID: String; var scalar: Float? = nil, muted: Bool? = nil }

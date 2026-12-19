@@ -85,7 +85,7 @@ private actor AppearanceProbe {
         var selected = AppearanceChoice.light
         let selector = NSHostingView(rootView: AppearanceSelector(selection: Binding(
             get: { selected }, set: { selected = $0 })))
-        selector.frame.size = NSSize(width: 288, height: 24)
+        selector.frame.size = NSSize(width: 288, height: 26)
         selector.layoutSubtreeIfNeeded()
         func segmentedControl(in view: NSView) -> NSSegmentedControl? {
             if let control = view as? NSSegmentedControl { return control }

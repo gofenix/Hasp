@@ -122,6 +122,7 @@ struct DeviceItem: Identifiable, Equatable {
     private let locationFetcher: any SolarLocationFetching, loginItem: any LoginItemManaging
     @ObservationIgnored private var solarLocationPending = false
     @ObservationIgnored private var scheduleTimer: Timer?
+    @ObservationIgnored private var batteryRefreshTimer: Timer?
     @ObservationIgnored private var panelVisible = false
     private let services: SwitchServices, menuServices: MenuBarServices
     @ObservationIgnored private var deviceCommands: [String: LatestRequest<Bool>] = [:]
@@ -242,8 +243,9 @@ struct DeviceItem: Identifiable, Equatable {
         let icons = await menuServices.snapshot(); applyMenuBarSnapshot(icons, revision: revision, retryPending: true) }
     func panelDidShow() { if menuBarOpening || menuBarRevealed { setMenuBarFolded(menuBarFolded) }
         keepAwake.refreshRemaining(); preparePanelPresentation()
-        refreshMenuBarItems(force: false); requestHardwareRefresh(includeBattery: false)
-        if CBCentralManager.authorization == .allowedAlways { ble.refresh() }; beginBluetoothIfNeeded() }
+        refreshMenuBarItems(force: false); requestHardwareRefresh(includeBattery: true)
+        if CBCentralManager.authorization == .allowedAlways { ble.refresh(force: true) }
+        beginBluetoothIfNeeded(); armBatteryRefreshTimer() }
     func preparePanelPresentation() {
         (outputs, inputs, panelVisible) = (outputs.sorted(by: sortOutputs), inputs.sorted(by: sortDevices), true) }
     func openBluetoothSettings() {
@@ -263,10 +265,17 @@ struct DeviceItem: Identifiable, Equatable {
                 let denied = CBCentralManager.authorization == .denied || CBCentralManager.authorization == .restricted
                 bluetoothGate = denied ? .denied : .ready; if !denied { bluetooth.start()
                     hardware.bluetoothStarted = true; requestHardwareRefresh(includeBattery: panelVisible)
-                    if panelVisible { ble.refresh() } }
+                    if panelVisible { ble.refresh(force: true) } }
                 self.hardware.bluetoothStarting = false } } }
     func panelDidClose() { (panelVisible, scheduleMenuVisible) = (false, false)
-        clearMenuBarSearch() }
+        batteryRefreshTimer?.invalidate(); batteryRefreshTimer = nil; clearMenuBarSearch() }
+    private func armBatteryRefreshTimer() {
+        batteryRefreshTimer?.invalidate()
+        batteryRefreshTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.panelVisible else { return }
+                self.requestHardwareRefresh(includeBattery: true)
+                if CBCentralManager.authorization == .allowedAlways { self.ble.refresh(force: true) } } } }
     struct PinnedMenuBarEntry: Identifiable, Equatable { var id: String { key }
         var key: String, name: String, icon: MenuBarIcon? }
     var orderedFoldedMenuBarIcons: [MenuBarIcon] {

@@ -104,6 +104,13 @@ enum SystemBluetoothCatalog { private static let cache = BackgroundBluetoothCata
         return kinds }
     static func finishRefresh() async { await cache.finishRefresh() }
     static func normalize(_ address: String) -> String { address.lowercased().filter { ("0"..."9").contains($0) || ("a"..."f").contains($0) } }
+    /// IOKit may expose the same MAC as a string or as 6 raw bytes (BD_ADDR).
+    static func normalize(property value: Any?) -> String? {
+        if let string = value as? String {
+            let key = normalize(string); return key.count == 12 ? key : nil }
+        let data = (value as? Data) ?? (value as? NSData).map { Data(referencing: $0) }
+        guard let data, data.count == 6 else { return nil }
+        return data.map { String(format: "%02x", $0) }.joined() }
     private static func load() -> [String: DeviceKind]? { let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/sbin/system_profiler"); process.arguments = ["SPBluetoothDataType", "-json"]
         let pipe = Pipe(); process.standardOutput = pipe
@@ -157,9 +164,9 @@ private enum BluetoothRegistry { static func value(_ service: io_registry_entry_
             defer { IOObjectRelease(iterator) }
             while case let service = IOIteratorNext(iterator), service != 0 {
                 defer { IOObjectRelease(service) }
-                let address = ["BD_ADDR", "Address", "DeviceAddress", "Bluetooth Address", "BluetoothAddress"].lazy
-                    .compactMap { value(service, $0) as? String }.first.map(SystemBluetoothCatalog.normalize)
-                if let address, !address.isEmpty, body(service, address) { return } } } }
+                let address = ["BD_ADDR", "Address", "DeviceAddress", "Bluetooth Address", "BluetoothAddress", "SerialNumber"].lazy
+                    .compactMap { SystemBluetoothCatalog.normalize(property: value(service, $0)) }.first
+                if let address, body(service, address) { return } } } }
 }
 enum BatteryReader {
     struct Levels { var single: Int?, left: Int?, right: Int?, casePercent: Int? = nil
@@ -194,16 +201,17 @@ final class BLEBatteryMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralD
     private let batteryService = CBUUID(string: "180F"); private let batteryLevel = CBUUID(string: "2A19")
     private let queue = DispatchQueue(label: "app.hasp.ble-battery", qos: .utility)
     private var central: CBCentralManager?
-    private var peripherals: [UUID: CBPeripheral] = [:]; private var pending = 0
+    private var peripherals: [UUID: CBPeripheral] = [:]; private var knownIDs: [UUID] = []
+    private var initiatedConnect = Set<UUID>(); private var pending = 0
     private var reading = false; private var lastRefresh = Date.distantPast
     private let lock = NSLock(); private var levels: [String: String] = [:]
     func level(named name: String) -> String? { let key = Self.fold(name); guard !key.isEmpty else { return nil }
         return lock.withLock { levels[key] ?? levels.first { key.contains($0.key) || $0.key.contains(key) }?.value } }
     // Share the delegates' serial queue to protect pending and reading.
-    func refresh() { queue.async { [weak self] in self?.refreshOnQueue() } }
-    private func refreshOnQueue() {
+    func refresh(force: Bool = false) { queue.async { [weak self] in self?.refreshOnQueue(force: force) } }
+    private func refreshOnQueue(force: Bool) {
         guard !reading else { return }
-        if !levels.isEmpty, Date().timeIntervalSince(lastRefresh) < 8 { return }
+        if !force, !levels.isEmpty, Date().timeIntervalSince(lastRefresh) < 8 { return }
         lastRefresh = Date(); if central == nil { reading = true
             central = CBCentralManager(delegate: self, queue: queue)
         } else { readConnected() } }
@@ -212,24 +220,32 @@ final class BLEBatteryMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralD
         readConnected() }
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) { peripheral.delegate = self
         peripheral.discoverServices([batteryService]) }
-    func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) { finishOne() }
+    func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        initiatedConnect.remove(peripheral.identifier); finishOne() }
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
-        guard let services = peripheral.services, !services.isEmpty else { return finishOne() }
+        guard let services = peripheral.services, !services.isEmpty else { return finishOne(for: peripheral) }
         for service in services { peripheral.discoverCharacteristics([batteryLevel], for: service) } }
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
-        guard let characteristics = service.characteristics, !characteristics.isEmpty else { return finishOne() }
+        guard let characteristics = service.characteristics, !characteristics.isEmpty else { return finishOne(for: peripheral) }
         for characteristic in characteristics { peripheral.readValue(for: characteristic) } }
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
         if let byte = characteristic.value?.first, (0...100).contains(Int(byte)), let name = peripheral.name {
             lock.withLock { levels[Self.fold(name)] = "\(byte)%" }
             DispatchQueue.main.async { [weak self] in self?.onUpdate?() } }
-        central?.cancelPeripheralConnection(peripheral); finishOne() }
+        finishOne(for: peripheral) }
     private func readConnected() { reading = false; guard let central, central.state == .poweredOn else { return }
-        let found = central.retrieveConnectedPeripherals(withServices: [batteryService]); guard !found.isEmpty else { return }
-        reading = true; pending = found.count
+        let connected = central.retrieveConnectedPeripherals(withServices: [batteryService])
+        let remembered = knownIDs.isEmpty ? [] : central.retrievePeripherals(withIdentifiers: knownIDs)
+        var seen = Set<UUID>(); var found: [CBPeripheral] = []
+        for peripheral in connected + remembered where seen.insert(peripheral.identifier).inserted { found.append(peripheral) }
+        guard !found.isEmpty else { return }
+        knownIDs = found.map(\.identifier); reading = true; pending = found.count
         for peripheral in found { peripherals[peripheral.identifier] = peripheral; peripheral.delegate = self
             if peripheral.state == .connected { peripheral.discoverServices([batteryService]) }
-            else { central.connect(peripheral, options: nil) } } }
-    private func finishOne() { pending = max(pending - 1, 0); if pending == 0 { reading = false } }
+            else { initiatedConnect.insert(peripheral.identifier); central.connect(peripheral, options: nil) } } }
+    private func finishOne(for peripheral: CBPeripheral? = nil) {
+        if let peripheral, initiatedConnect.remove(peripheral.identifier) != nil {
+            central?.cancelPeripheralConnection(peripheral) }
+        pending = max(pending - 1, 0); if pending == 0 { reading = false } }
     private static func fold(_ name: String) -> String { name.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current) }
 }

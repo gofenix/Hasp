@@ -172,13 +172,16 @@ private final class HaspGlassPanel: NSPanel {
         let height = fittingPanelHeight(), width = PanelLayout.width
         let x = max(visibleFrame.minX + 8, min(entry.frame.midX - width / 2, visibleFrame.maxX - 8 - width))
         let frame = NSRect(x: x, y: top - height, width: width, height: height)
-        let animated = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        // --open-panel is often launched in the background; AppKit may never run the fade-in, leaving alpha at 0.
+        let animated = !CommandLine.arguments.contains("--open-panel")
+            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         panelOpening = animated
         panel.alphaValue = animated ? 0 : 1
         panel.setFrame(frame.offsetBy(dx: 0, dy: animated ? 4 : 0), display: true)
         panel.orderFrontRegardless()
         panel.makeKey()
-        startPanelDismissMonitor()
+        // Keep --open-panel up for automation: resign/activate dismiss would close it immediately when launched in the background.
+        if !CommandLine.arguments.contains("--open-panel") { startPanelDismissMonitor() }
         if animated {
             let transition = panelTransition
             NSAnimationContext.runAnimationGroup { context in

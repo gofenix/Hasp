@@ -18,7 +18,6 @@ struct PanelView: View {
     var body: some View { VStack(spacing: PanelLayout.gap) {
             PanelHeader(state: model.screenLockState, keepAwake: model.keepAwakeState, lock: model.lockScreen,
                         onToggleKeepAwake: model.toggleKeepAwake, onSelectKeepAwakeDuration: model.startKeepAwake)
-                .padding(.horizontal, 4)
                 .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { headerHeight = $0 }
             ScrollView {
                 panelContent.padding(.bottom, 6)
@@ -41,14 +40,14 @@ struct PanelView: View {
         }
     }
     private var footer: some View { Button { model.openSettings() } label: {
-            PanelRow(height: PanelLayout.footerHeight) {
-                PanelIcon(symbol: "gearshape"); Text("设置").foregroundStyle(Color(nsColor: .labelColor))
-                Spacer(minLength: 0)
-                Text("⌘,").font(.system(size: 11, design: .monospaced)).foregroundStyle(Color(nsColor: .secondaryLabelColor))
-                    .accessibilityHidden(true)
-                Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(Color(nsColor: .secondaryLabelColor)).padding(.trailing, 10)
-            }.glassEffect(.clear.interactive(), in: .rect(cornerRadius: 12))
+            VStack(spacing: 0) {
+                Divider().opacity(0.55).padding(.bottom, 6)
+                PanelRow(height: PanelLayout.footerHeight) {
+                    PanelIcon(symbol: "gearshape"); Text("设置").foregroundStyle(Color(nsColor: .labelColor))
+                    Spacer(minLength: 0)
+                    Text("⌘,").font(.system(size: 11)).foregroundStyle(.tertiary).accessibilityHidden(true)
+                }
+            }
         }.buttonStyle(.plain).accessibilityLabel("设置") } }
 private struct PanelSection<Content: View>: View {
     var title: String
@@ -243,14 +242,26 @@ private struct FoldedMenuSection: View {
 struct DeviceRow: View {
     let item: DeviceItem
     let onToggle: @MainActor (Bool) -> Void
+    private var inlineBattery: String? {
+        guard item.connected, !item.pending, let battery = item.battery, !battery.isEmpty else { return nil }
+        return battery }
     var body: some View { PanelRow(height: PanelLayout.deviceRowHeight) {
             PanelIcon(symbol: item.symbolName, active: item.connected)
             VStack(alignment: .leading, spacing: 2) {
-                Text(item.name).lineLimit(1)
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Text(item.name).lineLimit(1).truncationMode(.tail)
+                    if let inlineBattery {
+                        Text("·").foregroundStyle(.secondary)
+                        Text(inlineBattery)
+                            .font(.system(size: 11, weight: panelBatteryEmphasis(inlineBattery) ? .semibold : .regular))
+                            .monospacedDigit()
+                            .foregroundStyle(panelBatteryEmphasis(inlineBattery) ? .primary : .secondary)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                }
                 if item.pending || item.failed { panelSecondaryText(item.subtitle).lineLimit(1) }
                 else if !item.connected && item.kind == .other { panelSecondaryText("未连接") } }
-            Spacer(minLength: 2)
-            if item.connected && !item.pending, let battery = item.battery { panelBatteryText(battery) }
+            Spacer(minLength: 12)
             PanelToggle(title: "连接\(item.name)", isOn: Binding(get: { item.switchOn }, set: { onToggle($0) }))
         }.help("\(item.name)\n\(item.subtitle)") } }
 struct SettingsView: View {

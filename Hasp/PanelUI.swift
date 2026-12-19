@@ -11,20 +11,24 @@ struct SoundSection: View {
         let available = state.outputs.filter { !$0.isInPairedGroup }, paired = state.outputs.filter(\.isInPairedGroup)
         let featured = paired.first { $0.id == state.recentHeadphoneID } ?? paired.first
         VStack(alignment: .leading, spacing: 0) {
-            PanelSectionTitle(title: "声音输出")
+            PanelSectionTitle(title: "声音")
             if let volume = state.volume, volume.canAdjustVolume || volume.canMute {
-                VolumeControlRow(volume: volume, onSetVolume: model.setOutputVolume, onToggleMute: model.toggleOutputMute) }
+                VolumeControlRow(volume: volume, onSetVolume: model.setOutputVolume, onToggleMute: model.toggleOutputMute)
+                    .padding(.bottom, 8) }
             if available.isEmpty { panelNote("没有可用的输出").padding(.vertical, 10) }
             ForEach(available, content: row)
             if let featured {
-                let title = paired.contains(where: \.connected) ? "已配对耳机" : "未连接的耳机"
-                PanelSectionTitle(title: title).padding(.top, 12); row(featured)
+                let connected = paired.contains(where: \.connected)
+                let title = connected ? "已配对耳机" : "未连接的耳机"
+                PanelSectionTitle(title: title, secondary: true).padding(.top, 10); row(featured)
                 let more = paired.filter { $0.id != featured.id }
                 if !more.isEmpty {
-                    PanelDisclosure(title: "更多未连接耳机 · \(more.count)", expanded: $expanded) { ForEach(more, content: row) } } }
+                    let moreTitle = connected ? "更多已配对耳机 · \(more.count)" : "更多未连接耳机 · \(more.count)"
+                    PanelDisclosure(title: moreTitle, expanded: $expanded) { ForEach(more, content: row) } } }
             if !state.audioInputs.isEmpty {
+                Divider().opacity(0.55).padding(.vertical, 8)
                 AudioInputRow(inputs: state.audioInputs, lockedUID: state.lockedInputUID, lockedName: state.lockedInputName,
-                              onSelect: model.selectAudioInput, onToggleLock: model.toggleLockCurrentAudioInput).padding(.top, 6)
+                              onSelect: model.selectAudioInput, onToggleLock: model.toggleLockCurrentAudioInput)
                 if state.inputLockPaused { panelSecondaryText("麦克风切换过于频繁，已暂停自动锁定").padding(.leading, PanelLayout.textInset) }
             } } }
     private func row(_ item: OutputItem) -> some View {
@@ -74,11 +78,11 @@ private struct VolumeScrubber: View {
             let travel = max(0, geometry.size.width - diameter)
             let fillWidth = diameter + CGFloat(max(0, min(1, level))) * travel
             ZStack(alignment: .leading) {
-                Capsule().fill(dark ? .white.opacity(0.10) : .black.opacity(0.08))
-                    .overlay { Capsule().strokeBorder(.primary.opacity(0.08), lineWidth: 0.5) }
+                Capsule().fill(dark ? .white.opacity(0.12) : .black.opacity(0.14))
+                    .overlay { Capsule().strokeBorder(.primary.opacity(0.12), lineWidth: 0.5) }
                 Capsule().fill(.white.opacity(muted ? 0.25 : (dark ? 0.88 : 0.96)))
                     .frame(width: fillWidth)
-                    .shadow(color: .black.opacity(dark ? 0.20 : 0.12), radius: 2, y: 0.5)
+                    .shadow(color: .black.opacity(dark ? 0.18 : 0.10), radius: 1.5, y: 0.5)
             }
             .overlay {
                 if focused && adjustable { Capsule().strokeBorder(.primary.opacity(0.55), lineWidth: 1).padding(-1) }
@@ -190,7 +194,7 @@ struct SoundOutputRow: View {
             } }
         if item.pending { return item.subtitle }
         let battery = item.battery.map { " · \($0)" } ?? ""
-        if item.isCurrent { return "当前输出 · " + (item.bluetoothAddress != nil ? "蓝牙" : item.kind.label) + battery }
+        if item.isCurrent { return (item.bluetoothAddress != nil ? "蓝牙" : item.kind.label) + battery }
         if item.bluetoothAddress != nil { return item.connected ? "蓝牙 · 已连接" + battery : "未连接" }
         return item.kind.label }
     @ViewBuilder private var trailing: some View {
@@ -219,8 +223,8 @@ struct SoundOutputRow: View {
                             .disabled(item.pending)
                     }.help("\(item.name)的连接操作").accessibilityLabel("\(item.name)的连接操作") } }
         .background {
-            if item.isCurrent { PanelSurface(radius: 10, elevated: true) }
-            else if hovered && !item.pending { RoundedRectangle(cornerRadius: 10).fill(.primary.opacity(0.05)) }
+            if item.isCurrent { PanelSurface(radius: 8, elevated: true) }
+            else if hovered && !item.pending { RoundedRectangle(cornerRadius: 8).fill(.primary.opacity(0.05)) }
         }
         .onHover { hovered = $0 }
         .contextMenu { if canDisconnect { Button("断开蓝牙连接", action: onDisconnect).disabled(item.pending) } } } }
@@ -290,16 +294,15 @@ struct AppearanceSelector: NSViewRepresentable {
     func makeNSView(context: Context) -> NSSegmentedControl {
         let control = NSSegmentedControl(labels: AppearanceChoice.allCases.map(\.rawValue),
             trackingMode: .selectOne, target: context.coordinator, action: #selector(Coordinator.changed(_:)))
-        control.segmentDistribution = .fillEqually; control.segmentStyle = .rounded; control.controlSize = .small
-        control.font = .systemFont(ofSize: 12); control.focusRingType = .none
-        // Keep system gray on the selected segment even when the popover is key.
-        control.selectedSegmentBezelColor = .unemphasizedSelectedContentBackgroundColor
+        control.segmentDistribution = .fillEqually; control.segmentStyle = .rounded; control.controlSize = .regular
+        control.font = .systemFont(ofSize: 12)
+        // Use the system selected bezel so light mode lifts instead of sinking into dark gray.
         control.setAccessibilityLabel("外观模式"); return control }
     func updateNSView(_ control: NSSegmentedControl, context: Context) {
         context.coordinator.selection = $selection
         control.selectedSegment = AppearanceChoice.allCases.firstIndex(of: selection) ?? 0 }
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSSegmentedControl, context: Context) -> CGSize? {
-        CGSize(width: proposal.width ?? PanelLayout.contentWidth, height: 24) }
+        CGSize(width: proposal.width ?? PanelLayout.contentWidth, height: 26) }
     @MainActor final class Coordinator: NSObject {
         var selection: Binding<AppearanceChoice>
         init(selection: Binding<AppearanceChoice>) { self.selection = selection }
@@ -325,8 +328,8 @@ struct PanelModule<Content: View>: View {
 
     var body: some View {
         content().frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 10).padding(.vertical, 9)
-            .background { PanelSurface(radius: 14) }
+            .padding(.horizontal, 10).padding(.vertical, 10)
+            .background { PanelSurface(radius: 12) }
     }
 }
 private struct PanelSurface: View {
@@ -337,11 +340,11 @@ private struct PanelSurface: View {
     var body: some View {
         let dark = colorScheme == .dark
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        let rim: [Color] = dark ? [.white.opacity(0.20), .white.opacity(0.05), .white.opacity(0.02)]
-                                : [.white.opacity(0.90), .white.opacity(0.35), .black.opacity(0.06)]
-        shape.fill(.white.opacity(dark ? (elevated ? 0.11 : 0.065) : (elevated ? 0.72 : 0.46)))
+        let rim: [Color] = dark ? [.white.opacity(0.16), .white.opacity(0.04), .white.opacity(0.02)]
+                                : [.white.opacity(0.50), .white.opacity(0.22), .black.opacity(0.05)]
+        // Restrained glass: lower fill, no drop shadow; elevated selection stays a light lift only.
+        shape.fill(.white.opacity(dark ? (elevated ? 0.10 : 0.055) : (elevated ? 0.26 : 0.28)))
             .overlay { shape.strokeBorder(LinearGradient(colors: rim, startPoint: .top, endPoint: .bottom), lineWidth: 0.5) }
-            .shadow(color: .black.opacity(dark ? 0 : 0.04), radius: 3, y: 1)
             .allowsHitTesting(false)
     }
 }
@@ -361,8 +364,12 @@ struct PanelRow<Content: View>: View {
             .frame(maxWidth: .infinity, alignment: .leading).frame(height: height).contentShape(Rectangle()) } }
 struct PanelSectionTitle: View {
     let title: String
-    var body: some View { Text(title).font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
-            .frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, 4) } }
+    var secondary = false
+    var body: some View {
+        Text(title)
+            .font(.system(size: secondary ? 10.5 : 11.5, weight: .semibold))
+            .foregroundStyle(secondary ? .tertiary : .secondary)
+            .frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, 6) } }
 struct PanelToggle: View {
     let title: String
     @Binding var isOn: Bool
@@ -422,6 +429,10 @@ enum HaspGlyph {
     panelSecondaryText(text).fixedSize(horizontal: false, vertical: true) }
 @MainActor func panelBatteryText(_ text: String) -> some View {
     panelSecondaryText(text).monospacedDigit().frame(width: PanelLayout.batteryWidth, alignment: .trailing) }
+@MainActor func panelBatteryEmphasis(_ text: String) -> Bool {
+    let digits = text.filter(\.isNumber)
+    guard let value = Int(digits), (0...100).contains(value) else { return false }
+    return value <= 20 }
 private struct PanelTextInset: ViewModifier {
     func body(content: Content) -> some View {
         content.frame(maxWidth: .infinity, alignment: .leading).padding(.leading, PanelLayout.textInset) } }

@@ -148,11 +148,14 @@ private actor FakeAudioRig {
     @MainActor static func main() async throws {
         NSApplication.shared.setActivationPolicy(.accessory)
 
-        // 1. Battery case formatting.
+        // 1. Battery case formatting and IOKit MAC property parsing.
         let withCase = BatteryReader.Levels(single: nil, left: 85, right: 90, casePercent: 70)
         precondition(withCase.subtitle == "L 85% · R 90% · 盒 70%")
         let withoutCase = BatteryReader.Levels(single: nil, left: 85, right: 90, casePercent: nil)
         precondition(withoutCase.subtitle == "L 85% · R 90%")
+        precondition(SystemBluetoothCatalog.normalize(property: "04-b5-b2-7b-86-a1") == "04b5b27b86a1")
+        precondition(SystemBluetoothCatalog.normalize(property: Data([0x04, 0xb5, 0xb2, 0x7b, 0x86, 0xa1])) == "04b5b27b86a1")
+        precondition(SystemBluetoothCatalog.normalize(property: "not-a-mac") == nil)
 
         // 2. KeepAwakeController lifecycle, reuse, expiry, failure, and deinit cleanup.
         var clock = Date(timeIntervalSince1970: 1_000_000)
