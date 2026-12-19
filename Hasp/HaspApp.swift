@@ -112,6 +112,10 @@ private final class HaspGlassPanel: NSPanel {
         host.sizingOptions = [.intrinsicContentSize]
         host.translatesAutoresizingMaskIntoConstraints = false
         glass.cornerRadius = 22
+        glass.wantsLayer = true
+        glass.layer?.cornerRadius = glass.cornerRadius
+        glass.layer?.cornerCurve = .continuous
+        glass.layer?.masksToBounds = true
         glass.style = .regular
         glass.contentView = host
         NSLayoutConstraint.activate([
@@ -179,6 +183,7 @@ private final class HaspGlassPanel: NSPanel {
         panel.alphaValue = animated ? 0 : 1
         panel.setFrame(frame.offsetBy(dx: 0, dy: animated ? 4 : 0), display: true)
         panel.orderFrontRegardless()
+        panel.invalidateShadow()
         panel.makeKey()
         // Keep --open-panel up for automation: resign/activate dismiss would close it immediately when launched in the background.
         if !CommandLine.arguments.contains("--open-panel") { startPanelDismissMonitor() }

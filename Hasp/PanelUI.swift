@@ -14,19 +14,16 @@ struct SoundSection: View {
             PanelSectionTitle(title: "声音")
             if let volume = state.volume, volume.canAdjustVolume || volume.canMute {
                 VolumeControlRow(volume: volume, onSetVolume: model.setOutputVolume, onToggleMute: model.toggleOutputMute)
-                    .padding(.bottom, 8) }
+                    .padding(.bottom, 5) }
             if available.isEmpty { panelNote("没有可用的输出").padding(.vertical, 10) }
             ForEach(available, content: row)
             if let featured {
-                let connected = paired.contains(where: \.connected)
-                let title = connected ? "已配对耳机" : "未连接的耳机"
-                PanelSectionTitle(title: title, secondary: true).padding(.top, 10); row(featured)
+                row(featured)
                 let more = paired.filter { $0.id != featured.id }
                 if !more.isEmpty {
-                    let moreTitle = connected ? "更多已配对耳机 · \(more.count)" : "更多未连接耳机 · \(more.count)"
-                    PanelDisclosure(title: moreTitle, expanded: $expanded) { ForEach(more, content: row) } } }
+                    PanelDisclosure(title: "更多耳机 · \(more.count)", expanded: $expanded) { ForEach(more, content: row) } } }
             if !state.audioInputs.isEmpty {
-                Divider().opacity(0.55).padding(.vertical, 8)
+                Divider().opacity(0.55).padding(.vertical, 4)
                 AudioInputRow(inputs: state.audioInputs, lockedUID: state.lockedInputUID, lockedName: state.lockedInputName,
                               onSelect: model.selectAudioInput, onToggleLock: model.toggleLockCurrentAudioInput)
                 if state.inputLockPaused { panelSecondaryText("麦克风切换过于频繁，已暂停自动锁定").padding(.leading, PanelLayout.textInset) }
@@ -54,7 +51,7 @@ private struct VolumeControlRow: View {
                             .foregroundStyle(volume.muted ? Color(nsColor: .secondaryLabelColor) : .black.opacity(0.75))
                             .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
                             .animation(reduceMotion ? nil : .default, value: symbol)
-                            .frame(width: 26, height: 26).contentShape(Circle())
+                            .frame(width: 24, height: 24).contentShape(Circle())
                     }.buttonStyle(.plain).disabled(!volume.canMute)
                         .help(volume.muted ? "取消静音" : "静音")
                         .accessibilityLabel(volume.muted ? "取消静音" : "静音")
@@ -62,7 +59,7 @@ private struct VolumeControlRow: View {
             Text(label).font(.system(size: 11, weight: .medium)).monospacedDigit()
                 .foregroundStyle(.primary.opacity(0.72)).frame(width: 32, alignment: .trailing)
                 .accessibilityHidden(true)
-        }.frame(height: 28)
+        }.frame(height: 24)
     }
 }
 private struct VolumeScrubber: View {
@@ -70,33 +67,36 @@ private struct VolumeScrubber: View {
     let onAdjust: (Float) -> Void
     @Environment(\.colorScheme) private var colorScheme
     @FocusState private var focused: Bool
+    @State private var keyboardFocus = false
     private var dark: Bool { colorScheme == .dark }
-    private let diameter: CGFloat = 26
+    private let diameter: CGFloat = 24
 
     var body: some View {
         GeometryReader { geometry in
             let travel = max(0, geometry.size.width - diameter)
             let fillWidth = diameter + CGFloat(max(0, min(1, level))) * travel
             ZStack(alignment: .leading) {
-                Capsule().fill(dark ? .white.opacity(0.12) : .black.opacity(0.14))
-                    .overlay { Capsule().strokeBorder(.primary.opacity(0.12), lineWidth: 0.5) }
+                Capsule().fill(dark ? .white.opacity(0.18) : .black.opacity(0.12))
                 Capsule().fill(.white.opacity(muted ? 0.25 : (dark ? 0.88 : 0.96)))
                     .frame(width: fillWidth)
                     .shadow(color: .black.opacity(dark ? 0.18 : 0.10), radius: 1.5, y: 0.5)
             }
             .overlay {
-                if focused && adjustable { Capsule().strokeBorder(.primary.opacity(0.55), lineWidth: 1).padding(-1) }
+                if focused && keyboardFocus { Capsule().strokeBorder(Color.accentColor.opacity(0.65), lineWidth: 1) }
             }
             .contentShape(Capsule())
             .gesture(DragGesture(minimumDistance: 0).onChanged { value in
                 guard adjustable, travel > 0 else { return }
+                keyboardFocus = false
                 focused = true
                 setLevel(Float((value.location.x - diameter) / travel))
             })
         }.frame(height: diameter)
         .focusable(adjustable, interactions: .edit).focused($focused).focusEffectDisabled()
+        .onChange(of: focused) { _, active in keyboardFocus = active && NSApp.currentEvent?.type == .keyDown }
         .onKeyPress(keys: [.leftArrow, .downArrow, .rightArrow, .upArrow]) { press in
             guard adjustable else { return .ignored }
+            keyboardFocus = true
             step(press.key == .leftArrow || press.key == .downArrow ? -0.05 : 0.05)
             return .handled
         }
@@ -123,19 +123,19 @@ private struct AudioInputRow: View {
     let lockedUID: String?, lockedName: String?
     let onSelect: (ListedInput) -> Void, onToggleLock: () -> Void
     private var isLocked: Bool { lockedUID != nil }
-    private var subtitle: String {
+    private var inputName: String {
         if let lockedUID { return inputs.first { $0.uid == lockedUID }?.name ?? "等待 \(lockedName ?? "已锁定麦克风")" }
         return (inputs.first(where: \.isCurrent) ?? inputs.first)?.name ?? "默认输入" }
     var body: some View { PanelRow(height: 34) {
             PanelIcon(symbol: isLocked ? "mic.fill" : "mic", symbolPointSize: 14, active: isLocked)
-            VStack(alignment: .leading, spacing: 1) { HStack(spacing: 4) {
-                    Text("麦克风")
+            VStack(alignment: .leading, spacing: 1) {
+                Text(inputName).lineLimit(1)
+                HStack(spacing: 4) {
+                    panelSecondaryText("麦克风")
                     if isLocked {
                         Label("已锁定", systemImage: "lock.fill").font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(Color(nsColor: .labelColor)).padding(.horizontal, 6).padding(.vertical, 2)
-                            .glassEffect(.clear, in: .capsule)
-                    } }
-                panelSecondaryText(subtitle).lineLimit(1) }
+                            .foregroundStyle(.primary.opacity(0.8))
+                    } } }
             Spacer(minLength: 4)
             Menu {
                 ForEach(inputs) { input in checkedMenuButton(input.name, checked: input.isCurrent) { onSelect(input) } }
@@ -181,7 +181,6 @@ struct PanelDisclosure<Content: View>: View {
             }.buttonStyle(.plain).accessibilityValue(expanded ? "已展开" : "已收起")
             if expanded { VStack(spacing: 0, content: content) } } } }
 struct SoundOutputRow: View {
-    @Environment(\.colorScheme) private var colorScheme
     let item: OutputItem
     let onUse: () -> Void, onDisconnect: () -> Void
     @State private var hovered = false
@@ -196,7 +195,7 @@ struct SoundOutputRow: View {
         if item.pending { return item.subtitle }
         let battery = item.battery.map { " · \($0)" } ?? ""
         if item.isCurrent { return (item.bluetoothAddress != nil ? "蓝牙" : item.kind.label) + battery }
-        if item.bluetoothAddress != nil { return item.connected ? "蓝牙 · 已连接" + battery : "未连接" }
+        if item.bluetoothAddress != nil { return item.connected ? "蓝牙 · 已连接" + battery : (item.failed ? "连接失败" : "") }
         return item.kind.label }
     @ViewBuilder private var trailing: some View {
         if item.pending { ProgressView().controlSize(.small) }
@@ -212,8 +211,8 @@ struct SoundOutputRow: View {
                 Button(action: onUse) { PanelRow {
                         PanelIcon(symbol: item.symbolName, active: item.isCurrent || item.connected)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(item.name).foregroundStyle(.primary).fontWeight(item.isCurrent ? .semibold : .regular).lineLimit(1)
-                            panelSecondaryText(status.isEmpty ? "输出" : status).lineLimit(1) }
+                            Text(item.name).foregroundStyle(.primary).fontWeight(item.isCurrent ? .medium : .regular).lineLimit(1)
+                            if !status.isEmpty { panelSecondaryText(status).lineLimit(1) } }
                         Spacer(minLength: 4); trailing
                     }
                 }.buttonStyle(.plain).disabled(item.pending).help("\(item.name)\n\(item.subtitle)")
@@ -224,11 +223,7 @@ struct SoundOutputRow: View {
                             .disabled(item.pending)
                     }.help("\(item.name)的连接操作").accessibilityLabel("\(item.name)的连接操作") } }
         .background {
-            if item.isCurrent {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(colorScheme == .dark ? Color.white.opacity(0.115) : Color.black.opacity(0.065))
-            }
-            else if hovered && !item.pending { RoundedRectangle(cornerRadius: 10).fill(.primary.opacity(0.05)) }
+            if hovered && !item.pending { RoundedRectangle(cornerRadius: 10).fill(.primary.opacity(0.05)) }
         }
         .onHover { hovered = $0 }
         .contextMenu { if canDisconnect { Button("断开蓝牙连接", action: onDisconnect).disabled(item.pending) } } } }
@@ -242,8 +237,15 @@ struct PanelHeader: View {
             HStack(spacing: 6) {
                 Image(nsImage: HaspGlyph.menuBarImage).resizable().renderingMode(.template)
                     .frame(width: 14, height: 14).foregroundStyle(.primary).accessibilityHidden(true)
-                Text("Hasp").font(.system(size: 13.5, weight: .semibold)).tracking(-0.2); Spacer(minLength: 8)
-                GlassEffectContainer(spacing: 6) { HStack(spacing: 6) {
+                Text("Hasp").font(.system(size: 13, weight: .medium)).tracking(-0.2); Spacer(minLength: 8)
+                if keepAwake.active {
+                    Button(action: onToggleKeepAwake) {
+                        Text(keepAwake.remainingMinutes == nil ? "防休眠中" : keepAwake.summary)
+                            .font(.system(size: 11, weight: .medium)).monospacedDigit().lineLimit(1)
+                            .frame(height: 28).contentShape(Rectangle())
+                    }.buttonStyle(.plain).help("关闭防休眠")
+                        .accessibilityLabel("关闭防休眠").accessibilityValue(keepAwake.summary) }
+                HStack(spacing: 4) {
                 HeaderIconButton(symbol: keepAwake.active ? "cup.and.saucer.fill" : "cup.and.saucer", pointSize: 13,
                                  label: "防休眠", identifier: "hasp.keep-awake",
                                  help: (keepAwake.active ? keepAwake.summary : "保持唤醒") + " · 右键选择时长",
@@ -254,14 +256,8 @@ struct PanelHeader: View {
                                 onSelectKeepAwakeDuration(preset) } }
                         if keepAwake.active { Divider(); Button("关闭防休眠", action: onToggleKeepAwake) } }
                 HeaderIconButton(symbol: "lock", pointSize: 14, label: "锁定屏幕", identifier: "hasp.lock-screen",
-                                 help: "锁定屏幕 · ⌃⌘Q", enabled: !state.pending, action: lock) } } }
-            if keepAwake.active { Button(action: onToggleKeepAwake) { HStack(spacing: 6) {
-                    Circle().fill(.primary.opacity(0.55)).frame(width: 5, height: 5).accessibilityHidden(true)
-                    Text(keepAwake.summary).foregroundStyle(Color(nsColor: .secondaryLabelColor)); Spacer(minLength: 4)
-                    Text("关闭").fontWeight(.medium).foregroundStyle(Color(nsColor: .labelColor))
-                }.font(PanelLayout.secondaryFont).padding(.horizontal, 9).padding(.vertical, 5)
-                    .contentShape(Capsule()).glassEffect(.regular.interactive(), in: .capsule)
-                }.buttonStyle(.plain).accessibilityLabel("关闭防休眠").accessibilityValue(keepAwake.summary) }
+                                 help: "锁定屏幕 · ⌃⌘Q", enabled: !state.pending, action: lock) }
+                    .glassEffect(.clear.interactive(), in: .capsule) }
             messageText(keepAwake.message); messageText(state.message) } }
     @ViewBuilder private func messageText(_ message: String?) -> some View { if let message { panelWrappedText(message) } } }
 private struct HeaderIconButton: View {
@@ -270,8 +266,7 @@ private struct HeaderIconButton: View {
     var highlighted = false, enabled = true
     var action: () -> Void
     var body: some View {
-        NativeHeaderIconButton(config: self).frame(width: 28, height: 28)
-            .glassEffect(.regular.interactive(enabled), in: .circle) } }
+        NativeHeaderIconButton(config: self).frame(width: 28, height: 28) } }
 private struct NativeHeaderIconButton: NSViewRepresentable {
     let config: HeaderIconButton
     func makeCoordinator() -> Coordinator { Coordinator(config.action) }
@@ -300,7 +295,7 @@ struct AppearanceSelector: NSViewRepresentable {
             trackingMode: .selectOne, target: context.coordinator, action: #selector(Coordinator.changed(_:)))
         control.segmentDistribution = .fillEqually; control.segmentStyle = .rounded; control.controlSize = .regular
         control.font = .systemFont(ofSize: 12)
-        // Use the system selected bezel so light mode lifts instead of sinking into dark gray.
+        control.selectedSegmentBezelColor = .controlBackgroundColor
         control.setAccessibilityLabel("外观模式"); return control }
     func updateNSView(_ control: NSSegmentedControl, context: Context) {
         context.coordinator.selection = $selection
@@ -332,7 +327,7 @@ struct PanelModule<Content: View>: View {
 
     var body: some View {
         content().frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 10).padding(.vertical, 9)
+            .padding(.horizontal, 10).padding(.vertical, 7)
             .background { PanelSurface(radius: 14) }
     }
 }
@@ -345,7 +340,10 @@ private struct PanelSurface: View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         let rim: [Color] = dark ? [.white.opacity(0.19), .white.opacity(0.055), .black.opacity(0.09)]
                                 : [.white.opacity(0.72), .white.opacity(0.22), .black.opacity(0.055)]
-        shape.fill(dark ? Color.black.opacity(0.29) : Color.white.opacity(0.38))
+        shape.fill(Color.black.opacity(dark ? 0.27 : 0.038))
+            .overlay {
+                if !dark { shape.fill(LinearGradient(colors: [.white.opacity(0.20), .clear], startPoint: .top, endPoint: .bottom)) }
+            }
             .overlay { shape.strokeBorder(LinearGradient(colors: rim, startPoint: .top, endPoint: .bottom), lineWidth: 0.5) }
             .allowsHitTesting(false)
     }
@@ -369,9 +367,9 @@ struct PanelSectionTitle: View {
     var secondary = false
     var body: some View {
         Text(title)
-            .font(.system(size: secondary ? 11 : 12, weight: secondary ? .medium : .semibold))
+            .font(.system(size: secondary ? 11 : 12, weight: .medium))
             .foregroundStyle(.primary.opacity(secondary ? 0.74 : 0.82))
-            .frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, 6) } }
+            .frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, 4) } }
 struct PanelToggle: View {
     let title: String
     @Binding var isOn: Bool

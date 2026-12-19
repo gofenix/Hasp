@@ -9,6 +9,7 @@ struct PanelView: View {
     @State private var contentHeight: CGFloat = 500
     @State private var headerHeight: CGFloat = 28
     @State private var footerHeight = PanelLayout.footerHeight
+    @State private var settingsHovered = false
     init(maximumHeight: CGFloat? = nil, initiallyExpanded: Bool = false, onHeightChange: @escaping (CGFloat) -> Void = { _ in }) {
         self.maximumHeight = maximumHeight; self.initiallyExpanded = initiallyExpanded
         self.onHeightChange = onHeightChange
@@ -21,7 +22,7 @@ struct PanelView: View {
                         onToggleKeepAwake: model.toggleKeepAwake, onSelectKeepAwakeDuration: model.startKeepAwake)
                 .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { headerHeight = $0 }
             ScrollView {
-                panelContent.padding(.bottom, 6)
+                panelContent
                     .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { contentHeight = $0 }
                     .padding(.horizontal, 6)
             }.frame(width: PanelLayout.contentWidth + 12)
@@ -35,22 +36,28 @@ struct PanelView: View {
         .onGeometryChange(for: CGFloat.self, of: { $0.size.height }, action: onHeightChange) }
     private var panelContent: some View {
         VStack(spacing: PanelLayout.gap) {
-            PanelModule { AppearanceSection() }
+            AppearanceSection().padding(.horizontal, 4)
             PanelModule { SoundSection(model: model, initiallyExpanded: initiallyExpanded) }
             PanelModule { InputDeviceSection(initiallyExpanded: initiallyExpanded) }
-            PanelModule { FoldedMenuSection(initiallyExpanded: initiallyExpanded) }
+            FoldedMenuSection(initiallyExpanded: initiallyExpanded).padding(.horizontal, 10)
         }
     }
     private var footer: some View { Button { model.openSettings() } label: {
             PanelRow(height: PanelLayout.footerHeight) {
-                PanelIcon(symbol: "gearshape", active: true); Text("设置").foregroundStyle(Color(nsColor: .labelColor))
+                PanelIcon(symbol: "gearshape", symbolPointSize: 14, active: true); Text("设置").foregroundStyle(Color(nsColor: .labelColor))
                 Spacer(minLength: 0)
                 Text("⌘,").font(.system(size: 11, design: .monospaced)).foregroundStyle(Color(nsColor: .secondaryLabelColor))
                     .accessibilityHidden(true)
                 Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
                     .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-            }.padding(.horizontal, 10).glassEffect(.clear.interactive(), in: .rect(cornerRadius: 12))
-        }.buttonStyle(.plain).accessibilityLabel("设置") } }
+            }.padding(.horizontal, 10).contentShape(Rectangle())
+                .background(.primary.opacity(settingsHovered ? 0.05 : 0), in: .rect(cornerRadius: 8))
+        }.buttonStyle(.plain).accessibilityLabel("设置")
+        .onHover { settingsHovered = $0 }
+        .overlay(alignment: .top) {
+            Rectangle().fill(.primary.opacity(0.14)).frame(height: 0.5).offset(y: -PanelLayout.gap / 2)
+                .allowsHitTesting(false)
+        } } }
 private struct PanelSection<Content: View>: View {
     var title: String
     @ViewBuilder var content: () -> Content
@@ -60,9 +67,9 @@ private struct PanelSection<Content: View>: View {
         }.frame(maxWidth: .infinity, alignment: .leading) } }
 private struct AppearanceSection: View {
     @Environment(AppModel.self) private var model
-    var body: some View { PanelSection(title: "外观") { VStack(alignment: .leading, spacing: 6) {
+    var body: some View { VStack(alignment: .leading, spacing: 6) {
             AppearanceSelector(selection: Binding(get: { model.appearanceChoice }, set: model.selectAppearance))
-            .frame(maxWidth: .infinity).accessibilityLabel("外观模式")
+                .frame(maxWidth: .infinity).frame(height: 26).accessibilityLabel("外观模式")
             if model.scheduleMode != .off {
                 HStack {
                     Text(model.isDark ? "当前深色" : "当前浅色").foregroundStyle(.secondary); Spacer()
@@ -82,7 +89,7 @@ private struct AppearanceSection: View {
                         .buttonStyle(.plain)
                     Button("自动化设置…") { openPrivacySettings("Automation") }
                 }.font(PanelLayout.secondaryFont) }
-        }.frame(maxWidth: .infinity, alignment: .leading) } } }
+        }.frame(maxWidth: .infinity, alignment: .leading) } }
 private struct InputDeviceSection: View {
     @Environment(AppModel.self) private var model
     @State private var otherDevicesExpanded: Bool
@@ -115,7 +122,7 @@ private struct FoldedMenuSection: View {
         let searching = model.menuState.searchActive || !model.menuState.searchQuery.isEmpty
         let matches = searching ? model.filteredFoldedMenuBarIcons : [], pinnedEntries = model.pinnedMenuBarEntries
         return VStack(spacing: 0) { PanelRow(height: PanelLayout.deviceRowHeight) {
-                PanelIcon(symbol: "menubar.arrow.up.rectangle", symbolPointSize: 17, active: true); Text("折叠状态栏")
+                PanelIcon(symbol: "menubar.arrow.up.rectangle", symbolPointSize: 14, active: true); Text("折叠状态栏")
                 Spacer(minLength: 4)
                 if model.menuState.recoveryPending {
                     Button("恢复显示") { model.setMenuBarFolded(false) }
