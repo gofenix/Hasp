@@ -8,12 +8,13 @@ struct PanelView: View {
     private let onHeightChange: (CGFloat) -> Void
     @State private var contentHeight: CGFloat = 500
     @State private var headerHeight: CGFloat = 28
+    @State private var footerHeight = PanelLayout.footerHeight
     init(maximumHeight: CGFloat? = nil, initiallyExpanded: Bool = false, onHeightChange: @escaping (CGFloat) -> Void = { _ in }) {
         self.maximumHeight = maximumHeight; self.initiallyExpanded = initiallyExpanded
         self.onHeightChange = onHeightChange
     }
     private var scrollLimit: CGFloat {
-        let chrome = PanelLayout.footerChrome + headerHeight
+        let chrome = PanelLayout.panelVerticalSpacing + headerHeight + footerHeight
         return max(0, (maximumHeight ?? model.settingsState.panelMaxHeight) - chrome) }
     var body: some View { VStack(spacing: PanelLayout.gap) {
             PanelHeader(state: model.screenLockState, keepAwake: model.keepAwakeState, lock: model.lockScreen,
@@ -28,6 +29,7 @@ struct PanelView: View {
             // Overlay scrollers sit on the segmented control, checkmark and switches.
             .scrollIndicators(.never).scrollDisabled(contentHeight <= scrollLimit).layoutPriority(1)
             footer.layoutPriority(2)
+                .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { footerHeight = $0 }
         }.frame(width: PanelLayout.contentWidth)
         .padding(.horizontal, PanelLayout.inset).padding(.vertical, PanelLayout.verticalInset)
         .onGeometryChange(for: CGFloat.self, of: { $0.size.height }, action: onHeightChange) }

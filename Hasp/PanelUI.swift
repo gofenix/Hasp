@@ -355,7 +355,7 @@ enum PanelLayout {
     static let deviceRowHeight: CGFloat = 36, footerHeight: CGFloat = 30
     static let accessoryWidth: CGFloat = 22, batteryWidth: CGFloat = 32
     static let contentWidth = width - 2 * inset, textInset = iconSize + gap
-    static let footerChrome = 2 * verticalInset + 2 * gap + footerHeight
+    static let panelVerticalSpacing = 2 * verticalInset + 2 * gap
     static let secondaryFont = Font.system(size: 11) }
 struct PanelRow<Content: View>: View {
     var height: CGFloat = PanelLayout.rowHeight
