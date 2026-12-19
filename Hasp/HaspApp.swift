@@ -165,7 +165,7 @@ private final class HaspGlassPanel: NSPanel {
               let screen = entry.screen ?? NSScreen.main else { return }
         let visibleFrame = screen.visibleFrame
         let top = entry.frame.minY - 6
-        model.settingsState.panelMaxHeight = max(1, min(640, top - visibleFrame.minY - 8))
+        model.settingsState.panelMaxHeight = max(1, min(720, top - visibleFrame.minY - 8))
         updateAppearance(dark: model.isDark)
         let start = DispatchTime.now().uptimeNanoseconds
         model.panelDidShow()

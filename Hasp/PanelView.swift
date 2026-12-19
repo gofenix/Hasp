@@ -43,13 +43,13 @@ struct PanelView: View {
     }
     private var footer: some View { Button { model.openSettings() } label: {
             PanelRow(height: PanelLayout.footerHeight) {
-                PanelIcon(symbol: "gearshape"); Text("设置").foregroundStyle(Color(nsColor: .labelColor))
+                PanelIcon(symbol: "gearshape", active: true); Text("设置").foregroundStyle(Color(nsColor: .labelColor))
                 Spacer(minLength: 0)
                 Text("⌘,").font(.system(size: 11, design: .monospaced)).foregroundStyle(Color(nsColor: .secondaryLabelColor))
                     .accessibilityHidden(true)
                 Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(Color(nsColor: .secondaryLabelColor)).padding(.trailing, 10)
-            }.glassEffect(.clear.interactive(), in: .rect(cornerRadius: 12))
+                    .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+            }.padding(.horizontal, 10).glassEffect(.clear.interactive(), in: .rect(cornerRadius: 12))
         }.buttonStyle(.plain).accessibilityLabel("设置") } }
 private struct PanelSection<Content: View>: View {
     var title: String
@@ -115,7 +115,7 @@ private struct FoldedMenuSection: View {
         let searching = model.menuState.searchActive || !model.menuState.searchQuery.isEmpty
         let matches = searching ? model.filteredFoldedMenuBarIcons : [], pinnedEntries = model.pinnedMenuBarEntries
         return VStack(spacing: 0) { PanelRow(height: PanelLayout.deviceRowHeight) {
-                PanelIcon(symbol: "menubar.arrow.up.rectangle", symbolPointSize: 17, active: model.menuBarFolded); Text("折叠状态栏")
+                PanelIcon(symbol: "menubar.arrow.up.rectangle", symbolPointSize: 17, active: true); Text("折叠状态栏")
                 Spacer(minLength: 4)
                 if model.menuState.recoveryPending {
                     Button("恢复显示") { model.setMenuBarFolded(false) }
@@ -250,20 +250,19 @@ struct DeviceRow: View {
     var body: some View { PanelRow(height: PanelLayout.deviceRowHeight) {
             PanelIcon(symbol: item.symbolName, active: item.connected)
             VStack(alignment: .leading, spacing: 2) {
-                HStack(alignment: .firstTextBaseline, spacing: 4) {
-                    Text(item.name).lineLimit(1).truncationMode(.tail)
-                    if let inlineBattery {
-                        Text("·").foregroundStyle(.secondary)
-                        Text(inlineBattery)
-                            .font(.system(size: 11, weight: panelBatteryEmphasis(inlineBattery) ? .semibold : .regular))
-                            .monospacedDigit()
-                            .foregroundStyle(panelBatteryEmphasis(inlineBattery) ? .primary : .secondary)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-                }
+                Text(item.name).lineLimit(1).truncationMode(.tail)
                 if item.pending || item.failed { panelSecondaryText(item.subtitle).lineLimit(1) }
                 else if !item.connected && item.kind == .other { panelSecondaryText("未连接") } }
-            Spacer(minLength: 12)
+            Spacer(minLength: 0)
+            if let inlineBattery {
+                let low = panelBatteryEmphasis(inlineBattery)
+                Text(inlineBattery)
+                    .font(.system(size: 11.5, weight: low ? .semibold : .medium))
+                    .monospacedDigit().lineLimit(1)
+                    .foregroundStyle(.primary.opacity(low ? 1 : 0.72))
+                    .frame(maxWidth: 68, alignment: .trailing).layoutPriority(1)
+                    .padding(.trailing, 12 - PanelLayout.gap)
+            }
             PanelToggle(title: "连接\(item.name)", isOn: Binding(get: { item.switchOn }, set: { onToggle($0) }))
         }.help("\(item.name)\n\(item.subtitle)") } }
 struct SettingsView: View {
@@ -287,7 +286,8 @@ struct SettingsView: View {
                     DatePicker("深色开始", selection: scheduleDate({ model.customStart }, set: model.setCustomStart), displayedComponents: .hourAndMinute)
                     DatePicker("深色结束", selection: scheduleDate({ model.customEnd }, set: model.setCustomEnd), displayedComponents: .hourAndMinute)
                     if model.customStart == model.customEnd { Text("开始与结束相同：不启用深色").font(.caption).foregroundStyle(.secondary) }
-                } else { Text(scheduleSummary).font(.caption).foregroundStyle(.secondary) } }
+                } else if model.scheduleMode == .solar {
+                    Text("日落后切换为深色，日出后恢复浅色").font(.caption).foregroundStyle(.secondary) } }
             Section("菜单栏") {
                 Toggle("启动时恢复折叠状态", isOn: Binding(
                     get: { model.settingsState.rememberMenuBarFold }, set: model.setRememberMenuBarFold))
@@ -296,7 +296,7 @@ struct SettingsView: View {
                         Text(entry.name); Spacer()
                         Button("取消固定") { model.unpinMenuBarKey(entry.key) }.controlSize(.small) } } }
             Section("声音") {
-                Toggle("显示显示器与虚拟音频输出", isOn: Binding(
+                Toggle("列出显示器和虚拟音频设备", isOn: Binding(
                     get: { model.settingsState.showAllAudioOutputs }, set: model.setShowAllAudioOutputs))
                 if let uid = model.audioState.lockedInputUID {
                     HStack {
@@ -326,13 +326,6 @@ struct SettingsView: View {
                         }.controlSize(.small) } } }
             if hotKeyCapture.errorAction == action, let message = hotKeyCapture.errorMessage {
                 Text(message).font(.caption).foregroundStyle(.secondary) } } }
-    private var scheduleSummary: String {
-        switch model.scheduleMode {
-        case .off: return "自动切换已关闭"
-        case .solar: return "日落到次日日出为深色"
-        case .fixed: return "18:00 至次日 06:00 为深色"
-        case .custom: return ""
-        } }
     private func scheduleDate(_ get: @escaping () -> Int, set: @escaping (Int) -> Void) -> Binding<Date> {
         Binding(get: {
             var calendar = Calendar(identifier: .gregorian); calendar.timeZone = .current

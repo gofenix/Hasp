@@ -60,7 +60,7 @@ private struct VolumeControlRow: View {
                         .accessibilityLabel(volume.muted ? "取消静音" : "静音")
                 }
             Text(label).font(.system(size: 11, weight: .medium)).monospacedDigit()
-                .foregroundStyle(.secondary).frame(width: 32, alignment: .trailing)
+                .foregroundStyle(.primary.opacity(0.72)).frame(width: 32, alignment: .trailing)
                 .accessibilityHidden(true)
         }.frame(height: 28)
     }
@@ -177,10 +177,11 @@ struct PanelDisclosure<Content: View>: View {
                         .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: expanded)
                         .frame(width: PanelLayout.iconSize)
                     Text(title).font(PanelLayout.secondaryFont); Spacer(minLength: 0)
-                }.foregroundStyle(.secondary)
+                }.foregroundStyle(.primary.opacity(0.72))
             }.buttonStyle(.plain).accessibilityValue(expanded ? "已展开" : "已收起")
             if expanded { VStack(spacing: 0, content: content) } } } }
 struct SoundOutputRow: View {
+    @Environment(\.colorScheme) private var colorScheme
     let item: OutputItem
     let onUse: () -> Void, onDisconnect: () -> Void
     @State private var hovered = false
@@ -223,7 +224,10 @@ struct SoundOutputRow: View {
                             .disabled(item.pending)
                     }.help("\(item.name)的连接操作").accessibilityLabel("\(item.name)的连接操作") } }
         .background {
-            if item.isCurrent { PanelSurface(radius: 10, elevated: true) }
+            if item.isCurrent {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(colorScheme == .dark ? Color.white.opacity(0.115) : Color.black.opacity(0.065))
+            }
             else if hovered && !item.pending { RoundedRectangle(cornerRadius: 10).fill(.primary.opacity(0.05)) }
         }
         .onHover { hovered = $0 }
@@ -334,17 +338,15 @@ struct PanelModule<Content: View>: View {
 }
 private struct PanelSurface: View {
     let radius: CGFloat
-    var elevated = false
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         let dark = colorScheme == .dark
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        let rim: [Color] = dark ? [.white.opacity(0.20), .white.opacity(0.05), .white.opacity(0.02)]
-                                : [.white.opacity(0.90), .white.opacity(0.35), .black.opacity(0.06)]
-        shape.fill(.white.opacity(dark ? (elevated ? 0.11 : 0.065) : (elevated ? 0.72 : 0.46)))
+        let rim: [Color] = dark ? [.white.opacity(0.19), .white.opacity(0.055), .black.opacity(0.09)]
+                                : [.white.opacity(0.72), .white.opacity(0.22), .black.opacity(0.055)]
+        shape.fill(dark ? Color.black.opacity(0.29) : Color.white.opacity(0.38))
             .overlay { shape.strokeBorder(LinearGradient(colors: rim, startPoint: .top, endPoint: .bottom), lineWidth: 0.5) }
-            .shadow(color: .black.opacity(dark ? 0 : 0.04), radius: 3, y: 1)
             .allowsHitTesting(false)
     }
 }
@@ -367,8 +369,8 @@ struct PanelSectionTitle: View {
     var secondary = false
     var body: some View {
         Text(title)
-            .font(.system(size: secondary ? 10.5 : 11.5, weight: .semibold))
-            .foregroundStyle(secondary ? .tertiary : .secondary)
+            .font(.system(size: secondary ? 11 : 12, weight: secondary ? .medium : .semibold))
+            .foregroundStyle(.primary.opacity(secondary ? 0.74 : 0.82))
             .frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, 6) } }
 struct PanelToggle: View {
     let title: String
@@ -424,7 +426,7 @@ enum HaspGlyph {
     Button(title, action: action).buttonStyle(.plain).font(PanelLayout.secondaryFont).foregroundStyle(.primary)
         .modifier(PanelTextInset()) }
 @MainActor func panelSecondaryText(_ text: String, font: Font = PanelLayout.secondaryFont) -> some View {
-    Text(text).font(font).foregroundStyle(.secondary) }
+    Text(text).font(font).foregroundStyle(.primary.opacity(0.72)) }
 @MainActor func panelWrappedText(_ text: String) -> some View {
     panelSecondaryText(text).fixedSize(horizontal: false, vertical: true) }
 @MainActor func panelBatteryText(_ text: String) -> some View {
