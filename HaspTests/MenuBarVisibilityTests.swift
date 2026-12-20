@@ -40,7 +40,43 @@ final class VisibilityFixture: MenuBarVisibilityStorage {
         catch let actual as MenuBarVisibilityError { precondition(String(describing: actual) == String(describing: error)) }
         catch { preconditionFailure("Unexpected \(error)") }
     }
+    static func testResidualGroup() throws {
+        let fixture = VisibilityFixture(try pack([
+            key("example.host"), ["isAllowed": true, "menuItemLocations": [key("example.child")]],
+            key("example.child"), ["isAllowed": true], key("example.other"), ["isAllowed": true],
+            key("example.userHidden"), ["isAllowed": false]
+        ]))
+        let transaction = MenuBarVisibilityTransaction(storage: fixture)
+        let apps: Set<String> = ["example.host", "example.child", "example.alias", "example.other"]
+        let expected = apps.union(["com.apple.campo"])
+        func identity(_ name: String) -> String? { name == "example.alias" || name == "example.child" ? "shared" : nil }
+        let plan = try transaction.prepare(owners: apps, applicationIdentity: identity)
+        try transaction.stage(plan); try transaction.commit(plan); try transaction.verify(plan)
+        func recover(_ remaining: Set<String>, _ stableMs: Double = 500, before: Set<String>? = nil) throws -> Set<String> {
+            try transaction.restoreResidualGroup(plan, expected: expected, before: before ?? expected,
+                                                 remaining: remaining, stableMs: stableMs, applicationIdentity: identity)
+        }
+        fails({ _ = try recover(["example.host"], 10) }, .layout)
+        fails({ _ = try recover(["com.apple.campo"]) }, .layout)
+        fails({ _ = try recover(apps) }, .layout)
+        fails({ _ = try recover(["example.host"], before: ["example.host", "example.child", "example.alias"]) }, .layout)
+        precondition(fixture.writes == 1)
+        fixture.ignoreWrite = true
+        fails({ _ = try recover(["example.host"]) }, .rollback)
+        precondition(fixture.originals == plan.originals)
+        fixture.ignoreWrite = false
+        let skipped = try recover(["example.host"])
+        precondition(skipped == ["example.host", "example.child", "example.alias"])
+        precondition(fixture.originals == ["example.other": true] && fixture.states["example.other"] == false)
+        precondition(fixture.states["example.host"] == true && fixture.states["example.child"] == true)
+        let writes = fixture.writes
+        _ = try transaction.extend(owners: apps, excluded: skipped, applicationIdentity: identity)
+        precondition(fixture.writes == writes)
+        try transaction.restore()
+        precondition(fixture.states == plan.records.states && fixture.originals.isEmpty)
+    }
     static func main() throws {
+        try testResidualGroup()
         let rows: [Any] = [key("com.example.magpie"), ["isAllowed": true, "location": ["unknown": 6], "extra": "preserve"],
                            key("com.example.lark"), ["isAllowed": true],
                            key("com.example.user-hidden"), ["isAllowed": false],
