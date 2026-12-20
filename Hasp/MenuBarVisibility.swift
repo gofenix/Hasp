@@ -55,9 +55,38 @@ struct MenuBarVisibilityRecords {
             if group.isEmpty { mapping.unmapped.formUnion(targets) } else if group.allSatisfy(\.isSafe) && !overlapsExcluded {
                 mapping.controls.formUnion(group.map(\.owner)); mapping.matched.formUnion(targets)
             } else { mapping.conflicts.formUnion(targets) } }; return mapping }
-    func changing(_ changes: [String: Bool]) throws -> Data { var next = rows
+    // A parent and its helper can both render while the shared switch lists only the helper.
+    func missingLocations(for requested: Set<String>, identity: (String) -> String?) throws -> [String: Data] {
+        var result = [String: Data]()
+        for owner in requested {
+            guard let entry = entries[owner], entry.allowed, let location = entry.value["location"],
+                  Self.owner(location) == owner, let app = identity(owner),
+                  let items = entry.value["menuItemLocations"] as? [Any], !items.isEmpty,
+                  items.allSatisfy({ item in
+                      guard let child = Self.owner(item), child != owner else { return false }
+                      return MenuBarVisibilityTransaction.mayHide(child) && identity(child) == app
+                  }) else { continue }
+            result[owner] = try PropertyListSerialization.data(fromPropertyList: location, format: .binary, options: 0)
+        }
+        return result
+    }
+    func containsAddedLocation(_ owner: String, data: Data) throws -> Bool {
+        let location = try PropertyListSerialization.propertyList(from: data, format: nil)
+        let items = entries[owner]?.value["menuItemLocations"] as? [Any] ?? []
+        return items.contains { ($0 as? NSObject)?.isEqual(location) == true }
+    }
+    func changing(_ changes: [String: Bool], locations: [String: Data] = [:]) throws -> Data { var next = rows
         for (owner, allowed) in changes.sorted(by: { $0.key < $1.key }) {
-            if let entry = entries[owner] { var value = entry.value; value["isAllowed"] = allowed; next[entry.index] = value
+            if let entry = entries[owner] { var value = entry.value; value["isAllowed"] = allowed
+                if let data = locations[owner] {
+                    let location = try PropertyListSerialization.propertyList(from: data, format: nil)
+                    guard Self.owner(location) == owner, var items = value["menuItemLocations"] as? [Any] else { throw MenuBarVisibilityError.format }
+                    if allowed {
+                        if let i = items.lastIndex(where: { ($0 as? NSObject)?.isEqual(location) == true }) { items.remove(at: i) }
+                    } else if !items.contains(where: { Self.owner($0) == owner }) { items.append(location) }
+                    value["menuItemLocations"] = items
+                }
+                next[entry.index] = value
             } else { let key: [String: Any] = ["bundle": ["_0": owner]]; next += [key, ["isAllowed": allowed, "location": key, "menuItemLocations": [key]] as [String: Any]] } }
         return try PropertyListSerialization.data(fromPropertyList: next, format: .binary, options: 0) }
 }
@@ -81,6 +110,15 @@ protocol MenuBarVisibilityStorage: AnyObject {
     func write(_ records: Data) throws
     func journal() throws -> [String: Bool]
     func saveJournal(_ originals: [String: Bool]) throws
+    func addedLocations() throws -> [String: Data]
+    func stageLocations(_ additions: [String: Data], originals: [String: Bool]) throws
+}
+extension MenuBarVisibilityStorage {
+    func addedLocations() throws -> [String: Data] { [:] }
+    func stageLocations(_ additions: [String: Data], originals: [String: Bool]) throws {
+        guard additions.isEmpty else { throw MenuBarVisibilityError.save }
+        try saveJournal(originals)
+    }
 }
 /// A serial worker owns this transaction. A durable journal precedes any hide,
 /// and restoration merges only our changes into the latest native records.
@@ -91,21 +129,23 @@ final class MenuBarVisibilityTransaction {
     struct PreparedFold {
         let records: MenuBarVisibilityRecords; let originals: [String: Bool]
         let controls: Set<String>; let targetOwners: Set<String>; let skippedOwners: Set<String>
+        let additions: [String: Data]
         var desired: [String: Bool] { originals.filter { controls.contains($0.key) }.mapValues { _ in false } } }
-    func prepare(owners: Set<String>, excluded: Set<String> = [], applicationIdentity: (String) -> String? = { _ in nil }) throws -> PreparedFold {
+    func prepare(owners: Set<String>, excluded: Set<String> = [], rendered: Set<String> = [], applicationIdentity: (String) -> String? = { _ in nil }) throws -> PreparedFold {
         let records = try readRecords(); var originals = try storage.journal(); let states = records.states
         let mapping = records.resolve(owners, excluded: excluded, applicationIdentity: applicationIdentity)
         guard mapping.unmapped.isEmpty else { throw MenuBarVisibilityError.unmappedOwner }
         for owner in mapping.controls where originals[owner] == nil && states[owner] == true { originals[owner] = true }
         return PreparedFold(records: records, originals: originals, controls: mapping.controls,
-                            targetOwners: owners.intersection(mapping.matched), skippedOwners: owners.intersection(mapping.conflicts)) }
-    func stage(_ plan: PreparedFold) throws { if !plan.originals.isEmpty { try stageJournal(plan.originals) } }
-    private func stageJournal(_ originals: [String: Bool]) throws { do { try storage.saveJournal(originals) } catch { throw MenuBarVisibilityError.save } }
-    func commit(_ plan: PreparedFold) throws { try writeChanges(plan.desired, to: plan.records) }
+                            targetOwners: owners.intersection(mapping.matched), skippedOwners: owners.intersection(mapping.conflicts),
+                            additions: try records.missingLocations(for: rendered.intersection(mapping.matched).intersection(mapping.controls), identity: applicationIdentity)) }
+    func stage(_ plan: PreparedFold) throws { if !plan.originals.isEmpty { try stageJournal(plan.originals, additions: plan.additions) } }
+    private func stageJournal(_ originals: [String: Bool], additions: [String: Data] = [:]) throws { do { try storage.stageLocations(additions, originals: originals) } catch { throw MenuBarVisibilityError.save } }
+    func commit(_ plan: PreparedFold) throws { try writeChanges(plan.desired, to: plan.records, locations: plan.additions) }
     func verify(_ plan: PreparedFold) throws { try verifyChanges(plan.desired, failure: .confirmation) }
     private func readRecords() throws -> MenuBarVisibilityRecords { try .init(data: storage.read()) }
-    private func writeChanges(_ desired: [String: Bool], to records: MenuBarVisibilityRecords) throws { let actual = records.states
-        if desired.contains(where: { actual[$0.key] != $0.value }) { try storage.write(records.changing(desired)) } }
+    private func writeChanges(_ desired: [String: Bool], to records: MenuBarVisibilityRecords, locations: [String: Data] = [:]) throws { let actual = records.states
+        if !locations.isEmpty || desired.contains(where: { actual[$0.key] != $0.value }) { try storage.write(records.changing(desired, locations: locations)) } }
     private func verifyChanges(_ desired: [String: Bool], failure: MenuBarVisibilityError) throws { guard !desired.isEmpty else { return }; let actual = try readRecords().states
         guard desired.allSatisfy({ actual[$0.key] == $0.value }) else { throw failure } }
     func fold(owners: Set<String>, excluded: Set<String> = [], applicationIdentity: (String) -> String? = { _ in nil }, confirm: () -> Bool?) throws {
@@ -167,8 +207,22 @@ final class MenuBarVisibilityTransaction {
         try restoreControls(targets, originals: originals, records: records) }
     private func restoreControls(_ targets: Set<String>, originals: [String: Bool], records: MenuBarVisibilityRecords) throws {
         let selected = originals.filter { targets.contains($0.key) }
-        guard !selected.isEmpty else { return }; try writeChanges(selected, to: records)
-        try verifyChanges(selected, failure: .rollback); try storage.saveJournal(originals.filter { !targets.contains($0.key) }) }
+        guard !selected.isEmpty else { return }
+        let additions = try storage.addedLocations().filter { selected[$0.key] != nil }
+        // Control Center needs the parent location when it processes the transition back to allowed.
+        try writeChanges(selected, to: records)
+        try verifyChanges(selected, failure: .rollback)
+        if !additions.isEmpty {
+            (storage as? NativeMenuBarVisibilityStorage)?.waitForRestoredLocations()
+            let current = try readRecords()
+            guard selected.allSatisfy({ current.states[$0.key] == $0.value }) else { throw MenuBarVisibilityError.rollback }
+            let cleanup = selected.filter { additions[$0.key] != nil }
+            try writeChanges(cleanup, to: current, locations: additions)
+            let restored = try readRecords()
+            for (owner, data) in additions where try restored.containsAddedLocation(owner, data: data) { throw MenuBarVisibilityError.rollback }
+            try verifyChanges(selected, failure: .rollback)
+        }
+        try storage.saveJournal(originals.filter { !targets.contains($0.key) }) }
 }
 final class NativeMenuBarVisibilityStorage: MenuBarVisibilityStorage {
     // Production addresses the explicit container and domain. A denied absolute-path write can appear successful in the local cache.
@@ -182,6 +236,9 @@ final class NativeMenuBarVisibilityStorage: MenuBarVisibilityStorage {
         precondition(transport != .container || configuration == Self.configuration, "An isolated test domain must select a non-container transport")
         configurationURL = configuration; self.folder = folder; self.transport = transport }
     private var journalURL: URL { folder.appendingPathComponent("visibility-restore-v1.json") }
+    fileprivate func waitForRestoredLocations() {
+        if transport == .container { Thread.sleep(forTimeInterval: 1.3) }
+    }
     func read() throws -> Data {
         // Prove file access before exporting. A denied export can silently return an empty domain.
         do { _ = try Data(contentsOf: configurationURL) } catch { throw MenuBarVisibilityError.access }
@@ -216,11 +273,28 @@ final class NativeMenuBarVisibilityStorage: MenuBarVisibilityStorage {
             if finished.wait(timeout: .now() + 1) == .timedOut { kill(process.processIdentifier, SIGKILL); process.waitUntilExit() }
             throw MenuBarVisibilityError.command }
         guard process.terminationStatus == 0 else { throw MenuBarVisibilityError.command } }
-    func journal() throws -> [String: Bool] { guard FileManager.default.fileExists(atPath: journalURL.path) else { return [:] }
-        let result = try JSONDecoder().decode([String: Bool].self, from: Data(contentsOf: journalURL))
-        guard result.allSatisfy({ MenuBarVisibilityTransaction.mayHide($0.key) && $0.value }) else { throw MenuBarVisibilityError.format }; return result }
-    func saveJournal(_ originals: [String: Bool]) throws { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        try JSONEncoder().encode(originals).write(to: journalURL, options: .atomic) }
+    private struct Recovery: Codable { var flags: [String: Bool]; var locations: [String: Data] }
+    private func recovery() throws -> Recovery {
+        guard FileManager.default.fileExists(atPath: journalURL.path) else { return Recovery(flags: [:], locations: [:]) }
+        let data = try Data(contentsOf: journalURL), decoder = JSONDecoder()
+        let result: Recovery
+        if let legacy = try? decoder.decode([String: Bool].self, from: data) { result = Recovery(flags: legacy, locations: [:]) }
+        else { result = try decoder.decode(Recovery.self, from: data) }
+        guard result.flags.allSatisfy({ MenuBarVisibilityTransaction.mayHide($0.key) && $0.value }),
+              Set(result.locations.keys).isSubset(of: result.flags.keys) else { throw MenuBarVisibilityError.format }
+        return result
+    }
+    func journal() throws -> [String: Bool] { try recovery().flags }
+    func addedLocations() throws -> [String: Data] { try recovery().locations }
+    func saveJournal(_ originals: [String: Bool]) throws { try stageLocations([:], originals: originals) }
+    func stageLocations(_ additions: [String: Data], originals: [String: Bool]) throws {
+        var locations = try addedLocations().filter { originals[$0.key] != nil }
+        locations.merge(additions) { old, _ in old }
+        let encoder = JSONEncoder()
+        let data = try locations.isEmpty ? encoder.encode(originals) : encoder.encode(Recovery(flags: originals, locations: locations))
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try data.write(to: journalURL, options: .atomic)
+    }
     func saveAttempt(_ report: [String: Any]) { try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         guard let data = try? JSONSerialization.data(withJSONObject: report, options: [.sortedKeys]) else { return }
         try? data.write(to: folder.appendingPathComponent("last-fold-attempt.json"), options: .atomic) }
@@ -350,7 +424,8 @@ final class ModernMenuBarFold: @unchecked Sendable {
                     cache(candidates); let started = DispatchTime.now().uptimeNanoseconds
                     func elapsed() -> Double { Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000 }
                     let applications = MenuBarOwnerApplications()
-                    let appPlan = try transaction.prepare(owners: Set(owners), excluded: pinnedThirdParty, applicationIdentity: applications.identity)
+                    let appPlan = try transaction.prepare(owners: Set(owners), excluded: pinnedThirdParty, rendered: rendered?.owners ?? [], applicationIdentity: applications.identity)
+                    attempt["supplementedOwners"] = appPlan.additions.keys.sorted()
                     let expected = appPlan.targetOwners.union(systemOwners); attempt["targetCount"] = expected.count
                     attempt["targetOwners"] = expected.sorted(); attempt["skippedOwners"] = appPlan.skippedOwners.sorted()
                     let systemPlan = try system.prepare(owners: Set(systemOwners)); let modulePlan = try MenuBarPrefs.prepareHide(excluding: pinnedModules)

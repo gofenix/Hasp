@@ -329,9 +329,10 @@ private enum Probe {
         defer { probeDefaults.removePersistentDomain(forName: suite) }
         let model = AppModel(store: SettingsStore(defaults: probeDefaults), menuServices: services)
         let controller = MenuBarController(model: model); let icons = await services.snapshot(); model.menuBarIcons = icons
-        let owners = Set(icons.compactMap(\.target?.bundleIdentifier)).filter(SystemMenuVisibility.isFoldTarget)
         let strips = MenuBarCensus.screenStrips(); let systemBefore = Set(MenuBarPrefs.shownSystemIcons().map(\.id))
         let renderedBefore = await Task.detached { MenuBarCensus.nativeRenderedMenu(strips: strips, inspectSystemExtras: true) }.value
+        guard let initialOwners = renderedBefore?.owners else { return ["refused": "Cannot read the initial menu bar."] }
+        let owners = initialOwners.union(icons.compactMap(\.target?.bundleIdentifier)).filter(SystemMenuVisibility.isFoldTarget)
         func settle() async -> Bool { let deadline = Date().addingTimeInterval(30)
             while model.menuState.layoutPending || transitionPending || model.menuBarScanPending {
                 if Date() > deadline { return false }
@@ -345,7 +346,10 @@ private enum Probe {
             return completed }
         let folded = await transition(to: true, label: "fold", switchKey: "foldSwitchOn")
         let renderedFolded = await Task.detached { MenuBarCensus.nativeRenderedMenu(strips: strips, inspectSystemExtras: true) }.value
-        let visibleFolded = renderedFolded?.owners; report["allTargetIconsHidden"] = visibleFolded.map { owners.isDisjoint(with: $0) } as Any? ?? "unknown"
+        let visibleFolded = renderedFolded?.owners
+        report["targetOwners"] = owners.sorted()
+        report["remainingTargetOwners"] = visibleFolded.map { owners.intersection($0).sorted() } as Any? ?? "unknown"
+        report["allTargetIconsHidden"] = visibleFolded.map { owners.isDisjoint(with: $0) } as Any? ?? "unknown"
         let activeSystemExtras: Set<String> = ["com.apple.menuextra.now-playing", "com.apple.menuextra.display"]
         if let renderedBefore, let renderedFolded { report["activeSystemExtrasBefore"] = renderedBefore.systemExtraIDs.intersection(activeSystemExtras).sorted()
             report["activeSystemExtrasStillVisible"] = renderedFolded.systemExtraIDs.intersection(activeSystemExtras).sorted() }
@@ -355,17 +359,29 @@ private enum Probe {
             report["allEligibleTargetIconsHidden"] = visibleFolded.map { $0.isDisjoint(with: targetOwners) } as Any? ?? "unknown"
             if let visibleBefore = renderedBefore?.owners, let visibleFolded { let skipped = Set(skippedOwners)
                 report["skippedIconVisibilityUnchanged"] = visibleBefore.intersection(skipped) == visibleFolded.intersection(skipped) } }
+        if folded, model.menuBarFolded, CommandLine.arguments.contains("--hold-fold-for-inspection") {
+            try? await Task.sleep(for: .seconds(4)) }
         _ = await transition(to: false, label: "restore", switchKey: "foldSwitchOff")
         let restored = try? MenuBarVisibilityRecords(data: storage.read()); report["allOriginalFlagsRestored"] = restored?.states == initial.states
+        func locations(_ records: MenuBarVisibilityRecords) -> [String: [String]] {
+            var result = [String: [String]]()
+            for row in records.diagnosticRows {
+                if let owner = row["owner"] as? String, let items = row["itemOwners"] as? [String] { result[owner] = items } }
+            return result }
+        let restoredLocations = restored.map(locations)
+        report["allOriginalLocationsRestored"] = locations(initial).allSatisfy { restoredLocations?[$0.key] == $0.value }
         report["systemModulesRestored"] = Set(MenuBarPrefs.shownSystemIcons().map(\.id)) == systemBefore
         report["inputAndSearchPreferencesRestored"] = (try? system.snapshot()) == systemSettingsBefore
         report["currentInputSourceUnchanged"] = inputBefore != nil && MenuBarCensus.currentInputIdentifier() == inputBefore
         report["pendingSystemRestoreCount"] = (try? system.journal().count) ?? -1
-        report["pendingRestoreCount"] = (try? storage.journal().count) ?? -1; var visibleAgain = false
+        report["pendingRestoreCount"] = (try? storage.journal().count) ?? -1; var missing: Set<String>?
         for _ in 0..<30 { let visible = await Task.detached { MenuBarCensus.nativeRenderedOwners(strips: strips) }.value
-            if let visible, owners.isSubset(of: visible) { visibleAgain = true; break }
+            missing = visible.map { owners.subtracting($0) }
+            if missing?.isEmpty == true { break }
             try? await Task.sleep(for: .milliseconds(100)) }
-        report["allTargetIconsVisibleAgain"] = visibleAgain; report["panelOpened"] = NSApp.windows.contains { $0.isVisible && $0.canBecomeKey }
+        report["missingAfterRestore"] = missing?.sorted() as Any? ?? "unknown"
+        report["allTargetIconsVisibleAgain"] = missing?.isEmpty == true
+        report["panelOpened"] = NSApp.windows.contains { $0.isVisible && $0.canBecomeKey }
         report["foregroundStayedSame"] = NSWorkspace.shared.frontmostApplication?.processIdentifier == foreground; withExtendedLifetime(controller) {}
         return report }
 }

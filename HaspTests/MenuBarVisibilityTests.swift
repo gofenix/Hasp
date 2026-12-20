@@ -4,6 +4,8 @@ final class VisibilityFixture: MenuBarVisibilityStorage {
     var data: Data
     var originals: [String: Bool] = [:]
     var writes = 0
+    var locations: [String: Data] = [:]
+    var failWriteNumber: Int?
     var readDenied = false
     var saveDenied = false
     var writeFailures = 0
@@ -16,6 +18,7 @@ final class VisibilityFixture: MenuBarVisibilityStorage {
     }
     func write(_ records: Data) throws {
         writes += 1
+        if writes == failWriteNumber { throw MenuBarVisibilityError.command }
         if writeFailures > 0 { writeFailures -= 1; throw MenuBarVisibilityError.command }
         if !ignoreWrite { data = records }
         if applyThenFailWrite {
@@ -25,9 +28,15 @@ final class VisibilityFixture: MenuBarVisibilityStorage {
         }
     }
     func journal() throws -> [String: Bool] { originals }
+    func addedLocations() throws -> [String: Data] { locations }
+    func stageLocations(_ additions: [String: Data], originals: [String: Bool]) throws {
+        try saveJournal(originals)
+        locations.merge(additions) { old, _ in old }
+    }
     func saveJournal(_ value: [String: Bool]) throws {
         if saveDenied { throw MenuBarVisibilityError.save }
         originals = value
+        locations = locations.filter { value[$0.key] != nil }
     }
     var states: [String: Bool] { try! MenuBarVisibilityRecords(data: data).states }
 }
@@ -39,6 +48,60 @@ final class VisibilityFixture: MenuBarVisibilityStorage {
         do { try body(); preconditionFailure("Expected \(error)") }
         catch let actual as MenuBarVisibilityError { precondition(String(describing: actual) == String(describing: error)) }
         catch { preconditionFailure("Unexpected \(error)") }
+    }
+    static func testParentLocation(_ folder: URL) throws {
+        let parent = "org.example.parent", child = "org.example.helper"
+        let location: [String: Any] = ["bundle": ["_0": parent], "opaque": 17]
+        let config = folder.appendingPathComponent("app.hasp.location-test.plist")
+        let support = folder.appendingPathComponent("location-support")
+        func storage() -> NativeMenuBarVisibilityStorage {
+            NativeMenuBarVisibilityStorage(configuration: config, folder: support, transport: .command)
+        }
+        func records(_ items: [[String: Any]], allowed: Bool = true) throws -> Data {
+            try pack([key(parent), ["isAllowed": allowed, "location": location, "menuItemLocations": items] as [String: Any]])
+        }
+        let initial = try records([key(child)])
+        try pack(["trackedApplications": initial]).write(to: config)
+        let store = storage(), transaction = MenuBarVisibilityTransaction(storage: store)
+        let owners: Set<String> = [parent, child]
+        func plan(_ requested: Set<String>, _ visible: Set<String>) throws -> MenuBarVisibilityTransaction.PreparedFold {
+            try transaction.prepare(owners: requested, rendered: visible, applicationIdentity: { _ in "one.app" })
+        }
+        precondition(try! plan([child], owners).additions.isEmpty)
+        precondition(try! plan(owners, [child]).additions.isEmpty)
+        precondition(try! transaction.prepare(owners: owners, rendered: owners, applicationIdentity: { $0 }).additions.isEmpty)
+        precondition(try! transaction.prepare(owners: owners, excluded: [child], rendered: owners, applicationIdentity: { _ in "one.app" }).additions.isEmpty)
+        let fold = try plan(owners, owners)
+        precondition(Set(fold.additions.keys) == [parent])
+        try transaction.stage(fold)
+        precondition(try! storage().addedLocations() == fold.additions)
+        try transaction.commit(fold); try transaction.verify(fold)
+        func rows(_ data: Data) throws -> NSArray {
+            try PropertyListSerialization.propertyList(from: data, format: nil) as! NSArray
+        }
+        precondition(try! rows(store.read()) == rows(records([key(child), location], allowed: false)))
+        // Fail the cleanup write. The first write must already show the parent and child.
+        let interrupted = VisibilityFixture(initial)
+        let engine = MenuBarVisibilityTransaction(storage: interrupted)
+        try engine.stage(fold); try engine.commit(fold)
+        interrupted.failWriteNumber = interrupted.writes + 2
+        fails({ try engine.restore() }, .command)
+        precondition(try! rows(interrupted.data) == rows(records([key(child), location])))
+        precondition(interrupted.originals == [parent: true] && interrupted.locations == fold.additions)
+        try MenuBarVisibilityTransaction(storage: interrupted).restore()
+        precondition(try! rows(interrupted.data) == rows(initial))
+        precondition(interrupted.originals.isEmpty && interrupted.locations.isEmpty)
+        // Restart after an unrelated item joined the same switch. Only our exact insertion should disappear.
+        let other = key("org.example.another")
+        try store.write(records([key(child), location, other], allowed: false))
+        try MenuBarVisibilityTransaction(storage: storage()).restore()
+        precondition(try! rows(store.read()) == rows(records([key(child), other])))
+        precondition(try! store.journal().isEmpty && store.addedLocations().isEmpty)
+        try store.write(records([key(child), location]))
+        let complete = try plan(owners, owners)
+        precondition(complete.additions.isEmpty)
+        try transaction.stage(complete); try transaction.commit(complete); try transaction.restore()
+        precondition(try! rows(store.read()) == rows(records([key(child), location])))
     }
     static func testResidualGroup() throws {
         let fixture = VisibilityFixture(try pack([
@@ -354,6 +417,7 @@ final class VisibilityFixture: MenuBarVisibilityStorage {
         let transportFolder = URL(fileURLWithPath: CommandLine.arguments.dropFirst().first ?? "verification/menu-visibility-transport", isDirectory: true)
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: transportFolder, withIntermediateDirectories: true)
+        try testParentLocation(transportFolder)
         let config = transportFolder.appendingPathComponent("app.hasp.transport-test.plist")
         let untouched: [String: Any] = ["opaque": ["nested": [1, 2, 3]], "anotherKey": "preserve"]
         var outer = untouched
