@@ -11,6 +11,7 @@ final class VisibilityFixture: MenuBarVisibilityStorage {
     var writeFailures = 0
     var ignoreWrite = false
     var applyThenFailWrite = false
+    var failAfterNextWrite = false
     init(_ data: Data) { self.data = data }
     func read() throws -> Data {
         if readDenied { throw MenuBarVisibilityError.access }
@@ -21,6 +22,7 @@ final class VisibilityFixture: MenuBarVisibilityStorage {
         if writes == failWriteNumber { throw MenuBarVisibilityError.command }
         if writeFailures > 0 { writeFailures -= 1; throw MenuBarVisibilityError.command }
         if !ignoreWrite { data = records }
+        if failAfterNextWrite { failAfterNextWrite = false; throw MenuBarVisibilityError.command }
         if applyThenFailWrite {
             applyThenFailWrite = false
             ignoreWrite = true
@@ -80,6 +82,25 @@ final class VisibilityFixture: MenuBarVisibilityStorage {
             try PropertyListSerialization.propertyList(from: data, format: nil) as! NSArray
         }
         precondition(try! rows(store.read()) == rows(records([key(child), location], allowed: false)))
+        // An incremental fold can introduce both a new switch and its missing parent.
+        let previous = "org.previous"
+        let incremental = VisibilityFixture(try pack([key(previous), ["isAllowed": true]] + (try rows(initial) as! [Any])))
+        let incrementalEngine = MenuBarVisibilityTransaction(storage: incremental)
+        try incrementalEngine.fold(owners: [previous], confirm: { true })
+        let priorRows = try rows(incremental.data)
+        func grow() throws -> MenuBarVisibilityTransaction.ExtendOutcome {
+            try incrementalEngine.extend(owners: owners, rendered: owners, applicationIdentity: { _ in "same.app" })
+        }
+        incremental.failAfterNextWrite = true
+        fails({ _ = try grow() }, .command)
+        precondition(try! rows(incremental.data) == priorRows)
+        precondition(incremental.originals == [previous: true] && incremental.locations.isEmpty)
+        precondition(try! grow().hidden == [parent])
+        precondition(incremental.locations == fold.additions && incremental.states[parent] == false)
+        let unchanged = incremental.writes
+        precondition(try! grow().hidden.isEmpty && incremental.writes == unchanged)
+        try incrementalEngine.restore()
+        precondition(incremental.states.values.allSatisfy { $0 } && incremental.locations.isEmpty)
         // Fail the cleanup write. The first write must already show the parent and child.
         let interrupted = VisibilityFixture(initial)
         let engine = MenuBarVisibilityTransaction(storage: interrupted)
@@ -138,7 +159,20 @@ final class VisibilityFixture: MenuBarVisibilityStorage {
         try transaction.restore()
         precondition(fixture.states == plan.records.states && fixture.originals.isEmpty)
     }
+    static func testColdMenu() throws {
+        let partial = MenuBarCensus.NativeRenderedMenu(owners: ["a"], renderedPIDs: [1])
+        let full = MenuBarCensus.NativeRenderedMenu(owners: ["a", "b"], renderedPIDs: [1, 2])
+        var samples: [MenuBarCensus.NativeRenderedMenu?] = [nil, partial, nil, partial, full, full]
+        let result = try ModernMenuBarFold.stableMenu(read: { samples.removeFirst() }, wait: {})
+        precondition(result.owners == full.owners && samples.isEmpty)
+        fails({ _ = try ModernMenuBarFold.stableMenu(read: { nil }, wait: {}) }, .unreadableLayout)
+        var toggle = false
+        fails({ _ = try ModernMenuBarFold.stableMenu(read: {
+            toggle.toggle(); return toggle ? partial : full
+        }, wait: {}) }, .unreadableLayout)
+    }
     static func main() throws {
+        try testColdMenu()
         try testResidualGroup()
         let rows: [Any] = [key("com.example.magpie"), ["isAllowed": true, "location": ["unknown": 6], "extra": "preserve"],
                            key("com.example.lark"), ["isAllowed": true],

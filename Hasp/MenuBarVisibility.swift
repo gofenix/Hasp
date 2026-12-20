@@ -163,19 +163,24 @@ final class MenuBarVisibilityTransaction {
     struct ExtendOutcome {
         var hidden: Set<String> = []; var pending: Set<String> = []; var skipped: Set<String> = [] }
     /// Stage and write newly owned switches. A failure rolls back this batch and preserves the earlier recovery journal.
-    func extend(owners: Set<String>, excluded: Set<String> = [], applicationIdentity: (String) -> String? = { _ in nil }) throws -> ExtendOutcome {
+    func extend(owners: Set<String>, excluded: Set<String> = [], rendered: Set<String> = [], applicationIdentity: (String) -> String? = { _ in nil }) throws -> ExtendOutcome {
         let records = try readRecords(), originals = try storage.journal(); let mapping = records.resolve(owners, excluded: excluded, applicationIdentity: applicationIdentity)
         // Only missing records are retryable. Protected groups stay visible.
         let skipped = owners.intersection(mapping.conflicts); let states = records.states
         // Owners already in the journal were folded by an earlier batch; writing them again would only repeat identical native values.
-        let added = mapping.controls.subtracting(originals.keys); let desired = Dictionary(uniqueKeysWithValues: added.filter { states[$0] == true }.map { ($0, false) })
-        guard !desired.isEmpty else { return ExtendOutcome(pending: mapping.unmapped, skipped: skipped) }
-        try stageJournal(originals.merging(desired.mapValues { _ in true }) { original, _ in original })
-        do { try writeChanges(desired, to: records); try verifyChanges(desired, failure: .confirmation) } catch { let failure = error
-            do { let undo = desired.mapValues { _ in true }; try writeChanges(undo, to: readRecords())
-                try verifyChanges(undo, failure: .rollback); try storage.saveJournal(originals) } catch { throw MenuBarVisibilityError.rollback }
+        let added = mapping.controls.subtracting(originals.keys).filter { states[$0] == true }
+        guard !added.isEmpty else { return ExtendOutcome(pending: mapping.unmapped, skipped: skipped) }
+        var merged = originals
+        for owner in added { merged[owner] = true }
+        let plan = PreparedFold(records: records, originals: merged, controls: added, targetOwners: mapping.matched,
+                                skippedOwners: skipped, additions: try records.missingLocations(
+                                    for: rendered.intersection(mapping.matched).intersection(added), identity: applicationIdentity))
+        try stage(plan)
+        do { try commit(plan); try verify(plan) } catch { let failure = error
+            do { try restoreControls(added, originals: merged, records: readRecords()) }
+            catch { throw MenuBarVisibilityError.rollback }
             throw failure }
-        return ExtendOutcome(hidden: Set(desired.keys), pending: mapping.unmapped, skipped: skipped) }
+        return ExtendOutcome(hidden: added, pending: mapping.unmapped, skipped: skipped) }
     /// Isolate only a stable minority of third-party failures after the full visual timeout.
     /// An unreadable host, a system item or no observable progress still requires full rollback.
     func restoreResidualGroup(_ plan: PreparedFold, expected: Set<String>, before: Set<String>,
@@ -397,6 +402,21 @@ final class ModernMenuBarFold: @unchecked Sendable {
         return (live + cached.filter { !liveIDs.contains($0.id) && $0.target.map { NSRunningApplication(processIdentifier: $0.pid)?.isTerminated == false } == true
         }).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending } }
     private func cache(_ candidates: [MenuBarIcon]) { cachedIcons.withLock { icons in var known = Set(icons.map(\.id)); icons += candidates.filter { known.insert($0.id).inserted } } }
+    // MenuBarAgent may not expose its complete AX tree immediately after launch.
+    static func stableMenu(read: () -> MenuBarCensus.NativeRenderedMenu?,
+                           wait: () -> Void = { Thread.sleep(forTimeInterval: 0.06) }) throws -> MenuBarCensus.NativeRenderedMenu {
+        let deadline = ContinuousClock.now + .milliseconds(1500)
+        var last: MenuBarCensus.NativeRenderedMenu?
+        for _ in 0..<26 {
+            let sample = read()
+            if let sample, !sample.owners.isEmpty, sample.owners == last?.owners,
+               sample.renderedPIDs == last?.renderedPIDs { return sample }
+            last = sample
+            guard ContinuousClock.now + .milliseconds(60) <= deadline else { break }
+            wait()
+        }
+        throw MenuBarVisibilityError.unreadableLayout
+    }
     @MainActor func apply(_ folded: Bool, icons: [MenuBarIcon], pinnedKeys: Set<String> = [],
                           completion: @escaping @MainActor @Sendable (MenuBarLayoutFailure?) -> Void) {
         let strips = MenuBarCensus.screenStrips()
@@ -414,17 +434,17 @@ final class ModernMenuBarFold: @unchecked Sendable {
                     let pinnedThirdParty = MenuBarPinKey.thirdPartyOwners(in: pinnedKeys)
                     let pinnedSystemOwners = MenuBarPinKey.systemVisibilityOwners(in: pinnedKeys); let pinnedModules = MenuBarPinKey.systemModules(in: pinnedKeys)
                     // The panel snapshot can predate a status item or omit an item rendered on an inactive display.
-                    let rendered = MenuBarCensus.nativeRenderedMenu(strips: strips)
-                    let source = completeIcons(icons.isEmpty ? MenuBarCensus.thirdPartyIcons(renderedPIDs: rendered?.renderedPIDs) : icons)
+                    let rendered = try Self.stableMenu { MenuBarCensus.nativeRenderedMenu(strips: strips) }
+                    let source = completeIcons(icons.isEmpty ? MenuBarCensus.thirdPartyIcons(renderedPIDs: rendered.renderedPIDs) : icons)
                     let candidates = source.filter { $0.target != nil && !$0.id.hasPrefix("system.") }
-                    let allOwners = Set(candidates.compactMap(\.target?.bundleIdentifier)).union(rendered?.owners ?? [])
+                    let allOwners = Set(candidates.compactMap(\.target?.bundleIdentifier)).union(rendered.owners)
                     let owners = allOwners.filter(MenuBarVisibilityTransaction.mayHide).subtracting(pinnedThirdParty)
                     let systemOwners = allOwners.filter(SystemMenuVisibility.manages).subtracting(pinnedSystemOwners)
                     attempt["systemOwners"] = systemOwners.sorted(); attempt["pinnedKeys"] = pinnedKeys.sorted()
                     cache(candidates); let started = DispatchTime.now().uptimeNanoseconds
                     func elapsed() -> Double { Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000 }
                     let applications = MenuBarOwnerApplications()
-                    let appPlan = try transaction.prepare(owners: Set(owners), excluded: pinnedThirdParty, rendered: rendered?.owners ?? [], applicationIdentity: applications.identity)
+                    let appPlan = try transaction.prepare(owners: Set(owners), excluded: pinnedThirdParty, rendered: rendered.owners, applicationIdentity: applications.identity)
                     attempt["supplementedOwners"] = appPlan.additions.keys.sorted()
                     let expected = appPlan.targetOwners.union(systemOwners); attempt["targetCount"] = expected.count
                     attempt["targetOwners"] = expected.sorted(); attempt["skippedOwners"] = appPlan.skippedOwners.sorted()
@@ -452,7 +472,7 @@ final class ModernMenuBarFold: @unchecked Sendable {
                         } while Date() < deadline; attempt["visualConfirmationMs"] = elapsed() - verifyStart
                         guard let hidden else { throw MenuBarVisibilityError.unreadableLayout }
                         if !hidden {
-                            guard let before = rendered?.owners else { throw MenuBarVisibilityError.unreadableLayout }
+                            let before = rendered.owners
                             let skipped = try transaction.restoreResidualGroup(appPlan, expected: expected, before: before,
                                 remaining: residual, stableMs: elapsed() - stableSince, applicationIdentity: applications.identity)
                             let eligible = expected.subtracting(skipped)
@@ -495,13 +515,14 @@ final class ModernMenuBarFold: @unchecked Sendable {
                 guard !owners.isEmpty else { DispatchQueue.main.async { completion(true, []) }
                     return }
                 let applications = MenuBarOwnerApplications()
-                let outcome = try transaction.extend(owners: owners, excluded: pinnedThirdParty, applicationIdentity: applications.identity)
+                let outcome = try transaction.extend(owners: owners, excluded: pinnedThirdParty, rendered: rendered, applicationIdentity: applications.identity)
                 if !outcome.hidden.isEmpty { cache(candidates) }; let skipped = outcome.skipped.sorted().joined(separator: ",")
                 Self.log.info("Extended fold: hidden=\(outcome.hidden.count) pending=\(outcome.pending.count) skipped=\(skipped, privacy: .public)")
                 DispatchQueue.main.async { completion(true, outcome.pending) } } catch {
                 // Keep the existing fold untouched; report failure without reverting anything that was already hidden.
                 Self.log.error("Extending the fold failed: reason=\(error.localizedDescription, privacy: .public)"); DispatchQueue.main.async { completion(false, []) } } } }
     @MainActor func updatePin(key: String, pinned: Bool, pinnedKeys: Set<String>, completion: @escaping @MainActor @Sendable (Bool) -> Void) {
+        let strips = MenuBarCensus.screenStrips()
         queue.async { [self] in var ok = true
             do {
                 if let module = MenuBarPinKey.systemModule(from: key) {
@@ -516,7 +537,7 @@ final class ModernMenuBarFold: @unchecked Sendable {
                         let transaction = MenuBarVisibilityTransaction(storage: storage); let applications = MenuBarOwnerApplications()
                         if pinned { try transaction.restore(owners: [owner], applicationIdentity: applications.identity)
                         } else { let pinnedThirdParty = MenuBarPinKey.thirdPartyOwners(in: pinnedKeys).union(fallbackSkippedOwners)
-                            _ = try transaction.extend(owners: [owner], excluded: pinnedThirdParty, applicationIdentity: applications.identity) } } } } catch {
+                            _ = try transaction.extend(owners: [owner], excluded: pinnedThirdParty, rendered: MenuBarCensus.nativeRenderedOwners(strips: strips) ?? [], applicationIdentity: applications.identity) } } } } catch {
                 Self.log.error("Updating pin failed: key=\(key, privacy: .public) pinned=\(pinned, privacy: .public) reason=\(error.localizedDescription, privacy: .public)")
                 ok = false
             }
