@@ -138,6 +138,26 @@ xcrun swiftc -swift-version 6 -strict-concurrency=complete -parse-as-library Has
 build/generate-icons
 ```
 
+## Verify the daily time window
+
+The optional [SwiftPM package](Package.swift) compiles the original
+[Solar implementation](Hasp/AppearanceAndSolar.swift) separately from the app.
+Use Swift 6.4 and Lean 4.36.0 for this check. The app keeps its existing
+Xcode toolchain. With Lean on PATH or `LEAN` set to its absolute path, run
+
+```sh
+DEVELOPER_DIR=/Applications/Xcode-27.2.0.app/Contents/Developer swift test
+```
+
+The [five Swim laws](Proofs/SolarTests/SolarLaws.swift) check the translated
+`Solar.isDark(minute:start:end:)` model for every Swift `Int` input. They cover
+both endpoints, empty windows, clockwise duration and rotating all three
+times together. A native Swift test exercises midnight and integer limits.
+This scope excludes sunrise calculations, permissions and appearance changes.
+The shared file references app tracing, so the proof target alone provides
+a [SwitchTrace.duration stub](Proofs/Support/SwitchTrace.swift) that traps if
+called. The verified functions never call it.
+
 ## Existing tests
 
 Run all standalone regression suites with the selected toolchain:

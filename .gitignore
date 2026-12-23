@@ -18,3 +18,7 @@ __pycache__/
 *.provisionprofile
 
 .playwright-mcp/
+
+# SwiftPM verification package
+/.build/
+/.swiftpm/
