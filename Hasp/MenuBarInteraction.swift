@@ -4,11 +4,23 @@ import Foundation
 import OSLog
 private struct MenuPresentationSnapshot {
     var visibility: NativeMenuVisibility, windows: [CGWindowID: CGRect]?, targetFrame: CGRect?, targetTerminated: Bool }
+enum SystemMenuPresentation {
+    static func windowHosts(owner: String, module: String?) -> Set<String> {
+        guard owner == "com.apple.MenuBarAgent", let module else { return [] }
+        var hosts: Set<String> = ["com.apple.controlcenter"]
+        if module == "WiFi" { hosts.insert("com.apple.wifi.WiFiAgent") }
+        return hosts }
+}
 // Electron tray items and menus can belong to different processes in the same app bundle.
 private final class MenuPresentationProbe: @unchecked Sendable {
     let target: MenuBarTarget, applications: [pid_t: AXUIElement]
+    private let windowHosts: Set<String>
     init(target: MenuBarTarget) {
         self.target = target
+        windowHosts = SystemMenuPresentation.windowHosts(owner: target.bundleIdentifier, module: target.systemModule)
+        // MenuBarAgent owns the button, but its AX tree includes unrelated items from every app.
+        // Track the presenting windows instead of registering observers or walking that tree.
+        guard windowHosts.isEmpty else { applications = [:]; return }
         let owner = NSRunningApplication(processIdentifier: target.pid).flatMap(MenuBarCensus.ownerApplicationURL)
         let related = owner.map { url in NSWorkspace.shared.runningApplications.filter { MenuBarCensus.ownerApplicationURL($0) == url } } ?? []
         applications = Dictionary(uniqueKeysWithValues: Set(related.map(\.processIdentifier)).union([target.pid]).map { pid in
@@ -16,8 +28,12 @@ private final class MenuPresentationProbe: @unchecked Sendable {
     }
     func windows() -> [CGWindowID: CGRect]? {
         guard let list = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] else { return nil }
+        // WiFiAgent may launch after the initial press.
+        var pids = Set(applications.keys); pids.insert(target.pid)
+        for host in windowHosts {
+            pids.formUnion(NSRunningApplication.runningApplications(withBundleIdentifier: host).map(\.processIdentifier)) }
         return list.reduce(into: [:]) { result, info in
-            guard let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value, applications[pid] != nil,
+            guard let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value, pids.contains(pid),
                   let number = info[kCGWindowNumber as String] as? NSNumber, let bounds = info[kCGWindowBounds as String] as? NSDictionary,
                   let rect = CGRect(dictionaryRepresentation: bounds), rect.height > 35 else { return }
             result[number.uint32Value] = rect }

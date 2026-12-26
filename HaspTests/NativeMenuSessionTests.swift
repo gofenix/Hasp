@@ -3,6 +3,23 @@ import Foundation
 @main
 enum NativeMenuSessionTests {
     static func main() {
+        let agent = "com.apple.MenuBarAgent", controlCenter = "com.apple.controlcenter", wifiAgent = "com.apple.wifi.WiFiAgent"
+        let hosts = SystemMenuPresentation.windowHosts(owner: agent, module: "WiFi")
+        expect(hosts == [controlCenter, wifiAgent], "track both network selection and the join dialog")
+        expect(SystemMenuPresentation.windowHosts(owner: agent, module: "Sound") == [controlCenter], "audio ignores WiFiAgent")
+        expect(SystemMenuPresentation.windowHosts(owner: agent, module: nil).isEmpty, "ignore unrelated hosted items")
+        expect(SystemMenuPresentation.windowHosts(owner: "org.example", module: "WiFi").isEmpty, "third-party items retain AX tracking")
+
+        var wifi = NativeMenuSessionState()
+        for _ in 0..<200 {
+            expect(!wifi.shouldFinish(presentationVisible: hosts.contains(controlCenter)), "keep the expanded network list interactive")
+        }
+        expect(!wifi.shouldFinish(visibility: .absent), "allow Control Center to hand off to WiFiAgent")
+        expect(!wifi.shouldFinish(presentationVisible: hosts.contains(wifiAgent)), "retain the join dialog")
+        expect(!wifi.shouldFinish(visibility: .absent), "restart dismissal confirmation after replacement")
+        expect(!wifi.shouldFinish(visibility: .absent), "wait for the final dialog to close")
+        expect(wifi.shouldFinish(visibility: .absent), "refold after the final dialog disappears")
+
         var state = NativeMenuSessionState()
         expect(!state.shouldFinish(presentationVisible: false), "wait for an asynchronous menu instead of folding before it opens")
         state.menuOpened()

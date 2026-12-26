@@ -83,8 +83,7 @@ private actor AppearanceProbe {
 
         // Native segmentation must still dispatch all three choices after resizing.
         var selected = AppearanceChoice.light
-        let selector = NSHostingView(rootView: AppearanceSelector(selection: Binding(
-            get: { selected }, set: { selected = $0 })))
+        let selector = NSHostingView(rootView: AppearanceSelector(selection: selected) { selected = $0 })
         selector.frame.size = NSSize(width: 288, height: 26)
         selector.layoutSubtreeIfNeeded()
         func segmentedControl(in view: NSView) -> NSSegmentedControl? {
@@ -97,6 +96,9 @@ private actor AppearanceProbe {
             precondition(control.sendAction(control.action, to: control.target))
             precondition(selected == choice)
         }
+        selector.rootView = AppearanceSelector(selection: .dark) { selected = $0 }
+        selector.layoutSubtreeIfNeeded()
+        precondition(segmentedControl(in: selector)?.selectedSegment == AppearanceChoice.allCases.firstIndex(of: .dark))
 
         var longDevice = model.inputs[0]
         longDevice.name = "工作室的超长名称无线键盘 Keyboard with a very long name"

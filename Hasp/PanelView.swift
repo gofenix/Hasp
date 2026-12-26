@@ -68,7 +68,7 @@ private struct PanelSection<Content: View>: View {
 private struct AppearanceSection: View {
     @Environment(AppModel.self) private var model
     var body: some View { VStack(alignment: .leading, spacing: 6) {
-            AppearanceSelector(selection: Binding(get: { model.appearanceChoice }, set: model.selectAppearance))
+            AppearanceSelector(selection: model.appearanceChoice, onSelect: model.selectAppearance)
                 .frame(maxWidth: .infinity).frame(height: 26).accessibilityLabel("外观模式")
             if model.scheduleMode != .off {
                 HStack {

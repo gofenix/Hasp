@@ -34,6 +34,14 @@ private final class MemoryVisibilityStorage: MenuBarVisibilityStorage {
     @MainActor static func main() async throws {
         NSApplication.shared.setActivationPolicy(.accessory)
 
+        // MenuBarAgent hosts several extras under the same PID. Resolve only the exact system identifier.
+        for (id, module) in ["wifi": "WiFi", "battery": "Battery", "sound": "Sound", "focusmode": "FocusModes"] {
+            precondition(MenuBarCensus.hostedModule(identifier: "com.apple.menuextra." + id) == module)
+        }
+        for id in ["com.apple.menuextra.wifi-settings", "org.example.wifi", "com.apple.menuextra.display"] {
+            precondition(MenuBarCensus.hostedModule(identifier: id) == nil)
+        }
+
         // 1. Stable pin keys, recency ordering, and search filtering.
         let lark = MenuBarIcon(id: "com.electron.lark.helper.pid.101.status.0", name: "飞书", status: "在线")
         let clash = MenuBarIcon(id: "com.follow.clash.pid.102.status.0", name: "Clash Verge", status: "Rule")
