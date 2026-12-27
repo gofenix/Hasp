@@ -2,13 +2,13 @@
 <h1 align="center">Hasp</h1>
 <p align="center">原生 Mac 菜单栏工具，在一个面板里整理图标、切换声音输出、管理蓝牙设备和深浅外观。</p>
 <p align="center">
-  <strong><a href="https://github.com/gofenix/Hasp/releases/download/v0.2.1/Hasp-0.2.1-universal.zip">下载 v0.2.1 通用版 ZIP</a></strong> ·
-  <a href="https://github.com/gofenix/Hasp/releases/tag/v0.2.1">版本说明</a> ·
+  <strong><a href="https://github.com/gofenix/Hasp/releases/download/v0.2.2/Hasp-0.2.2-universal.zip">下载 v0.2.2 通用版 ZIP</a></strong> ·
+  <a href="https://github.com/gofenix/Hasp/releases/tag/v0.2.2">版本说明</a> ·
   <a href="../README.md">English</a>
 </p>
 <p align="center">macOS 26 及以上 · 支持 Apple 芯片和 Intel Mac · 中文界面</p>
 
-Hasp 0.2.1 已使用 Developer ID 签名并通过 Apple 公证。
+Hasp 0.2.2 已使用 Developer ID 签名并通过 Apple 公证。
 
 <p align="center">
   <img src="images/hasp-light.png" width="42%" alt="Hasp 浅色模式菜单栏面板">
@@ -25,13 +25,17 @@ Hasp 0.2.1 已使用 Developer ID 签名并通过 Apple 公证。
 
 ## 安装 Hasp
 
-1. 下载上方 ZIP，在终端运行 `shasum -a 256 ~/Downloads/Hasp-0.2.1-universal.zip`，与 [SHA256SUMS.txt](https://github.com/gofenix/Hasp/releases/download/v0.2.1/SHA256SUMS.txt) 中的校验值核对。
+1. 下载上方 ZIP，在终端运行 `shasum -a 256 ~/Downloads/Hasp-0.2.2-universal.zip`，与 [SHA256SUMS.txt](https://github.com/gofenix/Hasp/releases/download/v0.2.2/SHA256SUMS.txt) 中的校验值核对。
 2. 解压后将完整的 `Hasp.app` 拖入「应用程序」，从那里打开。
 3. 点击菜单栏中的 Hasp，进入「设置 → 权限」，按需开启相应权限。
 
 管理菜单栏需要辅助功能权限。在 macOS 27 上，折叠图标还需要完全磁盘访问权限，以便读写菜单栏配置。其他功能无需完全磁盘访问权限。详见[系统兼容性和测试范围](compatibility.md)。
 
 蓝牙权限用于管理已配对的设备。新设备请先在 macOS 中完成配对。切换外观需要允许自动化控制 System Events。按当地日出日落切换时可选用定位。
+
+## 检查更新
+
+打开「设置 → 通用 → 软件更新」，点击「检查更新」。Hasp 仅在你主动检查时查询 GitHub 上的最新正式版。若有新版本，点击「查看新版」打开发布页，手动下载并安装。
 
 ## 反馈与开发
 
