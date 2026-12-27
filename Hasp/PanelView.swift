@@ -280,6 +280,11 @@ struct DeviceRow: View {
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
     @State private var hotKeyCapture = HotKeyCapture()
+    @State private var updates: UpdateChecker
+    @Environment(\.openURL) private var openURL
+    init(updates: UpdateChecker = UpdateChecker()) {
+        _updates = State(initialValue: updates)
+    }
     var body: some View {
         SettingsLayout(selection: Binding(get: { model.settingsState.selectedTab }, set: { model.settingsState.selectedTab = $0 })) {
             switch model.settingsState.selectedTab {
@@ -289,7 +294,42 @@ struct SettingsView: View {
         }.onChange(of: model.settingsState.selectedTab) { _, tab in if tab != .general { stopCapture() } }
         .onDisappear(perform: stopCapture) }
     private func stopCapture() { hotKeyCapture.stop(onSuspend: model.suspendHotKeys) }
+    private var updateStatus: String? {
+        switch updates.state {
+        case .idle, .checking: nil
+        case .current: "已是最新版本"
+        case .available(let version): "发现新版本 \(version)"
+        case .failed(let message): message
+        }
+    }
+    private var updateRow: some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Hasp \(updates.currentVersion)").font(.body).foregroundStyle(.primary)
+                if let updateStatus {
+                    Text(updateStatus).font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 0)
+            if updates.state == .checking {
+                ProgressView().controlSize(.small).accessibilityLabel("正在检查更新")
+            }
+            if case .available = updates.state, let url = updates.releaseURL {
+                Button("重新检查") { Task { await updates.check() } }
+                Button("查看新版") { openURL(url) }
+            } else {
+                Button(checkButtonTitle) { Task { await updates.check() } }
+                    .disabled(updates.state == .checking)
+            }
+        }.buttonStyle(.bordered).controlSize(.regular)
+    }
+    private var checkButtonTitle: String {
+        if case .failed = updates.state { return "重试" }
+        return "检查更新"
+    }
     private var general: some View { Form {
+            Section("软件更新") { updateRow }
             Section("自动外观") {
                 Picker("日程", selection: Binding(get: { model.scheduleMode }, set: { model.selectSchedule($0) })) {
                     Text("关闭自动切换").tag(ScheduleMode.off); Text("随日出日落").tag(ScheduleMode.solar)

@@ -29,7 +29,7 @@ let package = Package(
                 "Hasp/HaspApp.swift", "Hasp/MenuBarCore.swift", "Hasp/MenuBarInteraction.swift",
                 "Hasp/MenuBarVisibility.swift", "Hasp/PanelDismissMonitor.swift", "Hasp/PanelState.swift",
                 "Hasp/PanelUI.swift", "Hasp/PanelView.swift", "Hasp/PermissionCenter.swift",
-                "Hasp/SessionControls.swift",
+                "Hasp/SessionControls.swift", "Hasp/UpdateChecker.swift",
             ] + localExclusions,
             sources: ["Hasp/AppearanceAndSolar.swift", "Proofs/Support/SwitchTrace.swift"]
         ),
