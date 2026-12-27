@@ -31,22 +31,29 @@ final class BluetoothService: NSObject, @unchecked Sendable {
             if isPoweredOn() { return true }
             Thread.sleep(forTimeInterval: 0.015) }
         return isPoweredOn() }
-    func pairedDevices(onFallback: () -> Void = {}) -> [(address: String, name: String, kind: DeviceKind, connected: Bool)] {
-        let devices = IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice] ?? []
-        var hidKinds: [String: DeviceKind]?, unknown = Set<String>(); let catalog = SystemBluetoothCatalog.kindsByAddress()
-        let rows = devices.compactMap { device -> (String, String, DeviceKind, Bool)? in
-            let name = device.name ?? device.nameOrAddress ?? ""
+    func pairedDevices(onFallback: () -> Void = {}) -> [PairedDevice] { scan(includeBattery: false, onFallback: onFallback).devices }
+    /// Batteries are keyed by normalized address. A single registry pass also supplies any missing HID kinds.
+    func scan(includeBattery: Bool, onFallback: () -> Void = {}) -> (devices: [PairedDevice], batteries: [String: BatteryReader.Levels]) {
+        let native = IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice] ?? []
+        let found = native.compactMap { device -> (address: String, key: String, name: String, kind: DeviceKind?, connected: Bool)? in
             guard let address = device.addressString, !address.isEmpty else { return nil }
-            let key = SystemBluetoothCatalog.normalize(address)
-            var kind = DeviceClassifier.classify(name: name, classOfDevice: device.classOfDevice)
-            if kind == nil {
-                if hidKinds == nil { hidKinds = SystemBluetoothCatalog.hidKinds() }
-                kind = hidKinds?[key] }
-            if kind == nil { unknown.insert(key); kind = catalog[key] }
-            return (address, name.isEmpty ? "蓝牙设备" : name, kind ?? .other, device.isConnected()) }
+            let name = device.name ?? device.nameOrAddress ?? ""
+            return (address, SystemBluetoothCatalog.normalize(address), name,
+                    DeviceClassifier.classify(name: name, classOfDevice: device.classOfDevice), device.isConnected()) }
+        let connected = includeBattery ? Set(found.filter { $0.connected }.map { $0.key }) : []
+        var hidKinds: [String: DeviceKind] = [:], batteries: [String: BatteryReader.Levels] = [:]
+        if found.contains(where: { $0.kind == nil }) {
+            (hidKinds, batteries) = BluetoothRegistry.hidKindsAndBatteries(batteryAddresses: connected)
+        } else if includeBattery { batteries = BatteryReader.allLevels(addresses: connected) }
+        var unknown = Set<String>(); let catalog = SystemBluetoothCatalog.kindsByAddress()
+        let devices = found.map { device in
+            var kind = device.kind ?? hidKinds[device.key]
+            if kind == nil { unknown.insert(device.key); kind = catalog[device.key] }
+            return PairedDevice(address: device.address, name: device.name.isEmpty ? "蓝牙设备" : device.name,
+                                kind: kind ?? .other, connected: device.connected) }
         if !unknown.isEmpty, SystemBluetoothCatalog.refresh(addresses: unknown, onUpdate: { [weak self] in
             self?.onDevicesChanged?() }) { onFallback() }
-        return rows }
+        return (devices, batteries) }
     func connect(address: String) -> Bool {
         guard ensurePowered(), let device = IOBluetoothDevice(addressString: address) else { return false }
         if device.isConnected() { return true }
@@ -66,9 +73,13 @@ enum DeviceKind: String, Sendable {
         case .other: "antenna.radiowaves.left.and.right" } }
 }
 enum DeviceClassifier {
+    private static let posixLocale = Locale(identifier: "en_US_POSIX")
+    private static func fold(_ text: String) -> String {
+        if text.utf8.allSatisfy({ $0 < 0x80 }) { return text.lowercased() }
+        return text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: posixLocale) }
     static func classify(name: String, classOfDevice: UInt32) -> DeviceKind? {
         let major = (classOfDevice & 0x1F00) >> 8, minor = (classOfDevice & 0xFC) >> 2
-        let folded = name.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+        let folded = fold(name)
         switch major {
         case 0x04: return [0x01, 0x02, 0x06].contains(minor) ? .headphone : nil
         case 0x05:
@@ -80,7 +91,7 @@ enum DeviceClassifier {
             if containsKeyboard(folded) { return .keyboard }; return containsMouse(folded) ? .mouse : nil
         default: return nil } }
     static func classify(systemMinorType: String) -> DeviceKind? {
-        switch systemMinorType.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "en_US_POSIX")) {
+        switch fold(systemMinorType) {
         case "mouse": .mouse; case "keyboard": .keyboard; case "trackpad", "magic trackpad": .trackpad
         case "headphones", "headset": .headphone; default: nil } }
     private static func containsTrackpad(_ name: String) -> Bool { name.contains("trackpad") || name.contains("触控板") }
@@ -89,28 +100,49 @@ enum DeviceClassifier {
     private static func containsHeadphone(_ name: String) -> Bool {
         ["airpod", "beats", "headphone", "headset", "earbud", "buds", "耳机"].contains { name.contains($0) } }
 }
-enum SystemBluetoothCatalog { private static let cache = BackgroundBluetoothCatalog(lifetime: 300, loader: load)
+enum SystemBluetoothCatalog {
+    static let cacheKey = "hasp.bluetoothCatalogCache.v1"
+    private static let cacheLifetime: TimeInterval = 24 * 60 * 60
+    private static let cache: BackgroundBluetoothCatalog = {
+        let saved = restoredCache()
+        return BackgroundBluetoothCatalog(lifetime: 300, loader: load, initialSnapshot: saved?.kinds,
+            initialUnresolved: saved?.unresolved, onPersist: { persistCache(kinds: $0, unresolved: $1) }) }()
+    static func restoredCache(from defaults: UserDefaults = .standard, now: Date = Date()) -> (kinds: [String: DeviceKind], unresolved: Set<String>)? {
+        guard let saved = defaults.dictionary(forKey: cacheKey), let savedAt = saved["savedAt"] as? Date,
+              let kinds = saved["kinds"] as? [String: String], let unresolved = saved["unresolved"] as? [String],
+              (0..<cacheLifetime).contains(now.timeIntervalSince(savedAt)) else { return nil }
+        return (kinds.compactMapValues(DeviceKind.init(rawValue:)), Set(unresolved)) }
+    static func persistCache(kinds: [String: DeviceKind], unresolved: Set<String>, to defaults: UserDefaults = .standard, now: Date = Date()) {
+        defaults.set(["savedAt": now, "kinds": kinds.mapValues(\.rawValue), "unresolved": unresolved.sorted()] as [String: Any], forKey: cacheKey) }
     static func kindsByAddress() -> [String: DeviceKind] { cache.values }
     static func refresh(addresses: Set<String>, onUpdate: @escaping @MainActor @Sendable () -> Void) -> Bool {
         cache.refresh(addresses: addresses, onUpdate: onUpdate) }
-    static func hidKinds() -> [String: DeviceKind] { var kinds: [String: DeviceKind] = [:]
-        BluetoothRegistry.visit(["AppleDeviceManagementHIDEventService", "IOBluetoothHIDDriver"]) { service, address in
-            guard BluetoothRegistry.value(service, "PrimaryUsagePage") as? Int == 1 else { return false }
-            switch BluetoothRegistry.value(service, "PrimaryUsage") as? Int {
-            case 2: kinds[address] = kinds[address] ?? .mouse
-            case 6: kinds[address] = .keyboard
-            default: break }
-            return false }
-        return kinds }
     static func finishRefresh() async { await cache.finishRefresh() }
-    static func normalize(_ address: String) -> String { address.lowercased().filter { ("0"..."9").contains($0) || ("a"..."f").contains($0) } }
+    private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
+    /// The lowercase ASCII hex digit for a byte, or nil for anything else.
+    @inline(__always) static func hexDigit(_ byte: UInt8) -> UInt8? {
+        switch byte {
+        case 0x30...0x39, 0x61...0x66: byte
+        case 0x41...0x46: byte | 0x20
+        default: nil } }
+    static func normalize(_ address: String) -> String {
+        // Size exactly: a 12-digit key fits Swift's inline string storage and never reaches the heap.
+        let count = address.utf8.reduce(0) { hexDigit($1) == nil ? $0 : $0 + 1 }
+        return String(unsafeUninitializedCapacity: count) { buffer in
+            var index = 0
+            for byte in address.utf8 { if let digit = hexDigit(byte) { buffer[index] = digit; index += 1 } }
+            return index } }
     /// IOKit may expose the same MAC as a string or as 6 raw bytes (BD_ADDR).
     static func normalize(property value: Any?) -> String? {
         if let string = value as? String {
             let key = normalize(string); return key.count == 12 ? key : nil }
         let data = (value as? Data) ?? (value as? NSData).map { Data(referencing: $0) }
         guard let data, data.count == 6 else { return nil }
-        return data.map { String(format: "%02x", $0) }.joined() }
+        return String(unsafeUninitializedCapacity: 12) { buffer in
+            var index = 0
+            for byte in data {
+                buffer[index] = hexDigits[Int(byte >> 4)]; buffer[index + 1] = hexDigits[Int(byte & 0x0F)]; index += 2 }
+            return index } }
     private static func load() -> [String: DeviceKind]? { let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/sbin/system_profiler"); process.arguments = ["SPBluetoothDataType", "-json"]
         let pipe = Pipe(); process.standardOutput = pipe
@@ -134,7 +166,15 @@ final class BackgroundBluetoothCatalog: @unchecked Sendable { private let lock =
     private let lifetime: TimeInterval
     private var snapshot: [String: DeviceKind] = [:], updatedAt = Date.distantPast, loading = false
     private var queried = Set<String>(), unresolved = Set<String>()
-    init(lifetime: TimeInterval = 5, loader: @escaping @Sendable () -> [String: DeviceKind]?) { self.lifetime = lifetime; self.loader = loader }
+    private let onPersist: (@Sendable ([String: DeviceKind], Set<String>) -> Void)?
+    /// Purely in memory unless the caller supplies a restored snapshot and a persistence callback.
+    init(lifetime: TimeInterval = 5, loader: @escaping @Sendable () -> [String: DeviceKind]?,
+         initialSnapshot: [String: DeviceKind]? = nil, initialUnresolved: Set<String>? = nil,
+         onPersist: (@Sendable ([String: DeviceKind], Set<String>) -> Void)? = nil) {
+        self.lifetime = lifetime; self.loader = loader; self.onPersist = onPersist
+        if initialSnapshot != nil || initialUnresolved != nil {
+            snapshot = initialSnapshot ?? [:]; unresolved = initialUnresolved ?? []
+            queried = unresolved.union(snapshot.keys); updatedAt = Date() } }
     var values: [String: DeviceKind] { lock.withLock { snapshot } }
     func finishRefresh() async { await withCheckedContinuation { continuation in queue.async { continuation.resume() } } }
     @discardableResult func refresh(addresses: Set<String>? = nil, onUpdate: @escaping @MainActor @Sendable () -> Void) -> Bool {
@@ -145,18 +185,43 @@ final class BackgroundBluetoothCatalog: @unchecked Sendable { private let lock =
             loading = addresses.map { !$0.subtracting(unresolved).isSubset(of: queried) } ?? expired; return loading }
         guard shouldLoad else { return false }
         queue.async { [self] in
-            let result = loader(); let changed = lock.withLock {
+            let result = loader(); let (changed, misses) = lock.withLock { () -> (Bool, Set<String>) in
                 defer { updatedAt = Date(); loading = false }
-                if let addresses { queried.formUnion(addresses) }; guard let result else { return false }
+                if let addresses { queried.formUnion(addresses) }; guard let result else { return (false, []) }
                 let changed = result != snapshot; unresolved.subtract(result.keys)
                 if let addresses { unresolved.formUnion(addresses.subtracting(result.keys)) }
-                snapshot = result; return changed }
+                snapshot = result; return (changed, unresolved) }
+            if let result { onPersist?(result, misses) }
             if changed { DispatchQueue.main.async(execute: onUpdate) } }
         return true }
 }
-private enum BluetoothRegistry { static func value(_ service: io_registry_entry_t, _ key: String) -> CFTypeRef? {
-        IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() }
-    static func visit(_ classes: [String], _ body: (io_registry_entry_t, String) -> Bool) {
+enum BluetoothRegistry {
+    private static let addressKeys = ["BD_ADDR", "Address", "DeviceAddress", "Bluetooth Address", "BluetoothAddress", "SerialNumber"]
+    private static let hidClasses = ["AppleDeviceManagementHIDEventService", "IOBluetoothHIDDriver"]
+    fileprivate static let batteryClasses = ["AppleHSBluetoothDevice", "AppleDeviceManagementHIDEventService", "IOBluetoothObject"]
+    /// Copy every property in one kernel call, instead of trapping once per key.
+    private static func properties(_ service: io_registry_entry_t) -> NSDictionary? {
+        var raw: Unmanaged<CFMutableDictionary>?
+        guard IORegistryEntryCreateCFProperties(service, &raw, kCFAllocatorDefault, 0) == KERN_SUCCESS else { return nil }
+        return raw?.takeRetainedValue() }
+    /// Reads HID kinds and batteries together, so providers holding both are walked once. Battery providers keep their priority order.
+    static func hidKindsAndBatteries(batteryAddresses: Set<String>) -> (kinds: [String: DeviceKind], batteries: [String: BatteryReader.Levels]) {
+        var kinds: [String: DeviceKind] = [:], batteries: [String: BatteryReader.Levels] = [:]
+        for name in batteryClasses + hidClasses.filter({ !batteryClasses.contains($0) }) {
+            let readsHID = hidClasses.contains(name)
+            let readsBattery = batteryClasses.contains(name) && batteries.count < batteryAddresses.count
+            guard readsHID || readsBattery else { continue }
+            visit([name]) { properties, address in
+                if readsHID, properties["PrimaryUsagePage"] as? Int == 1 {
+                    switch properties["PrimaryUsage"] as? Int {
+                    case 2: kinds[address] = kinds[address] ?? .mouse
+                    case 6: kinds[address] = .keyboard
+                    default: break } }
+                if readsBattery, batteries[address] == nil, batteryAddresses.contains(address) {
+                    batteries[address] = BatteryReader.read(properties) }
+                return !readsHID && batteries.count == batteryAddresses.count } }
+        return (kinds, batteries) }
+    fileprivate static func visit(_ classes: [String], _ body: (NSDictionary, String) -> Bool) {
         for name in classes {
             guard let matching = IOServiceMatching(name) else { continue }
             var iterator: io_iterator_t = 0
@@ -164,9 +229,9 @@ private enum BluetoothRegistry { static func value(_ service: io_registry_entry_
             defer { IOObjectRelease(iterator) }
             while case let service = IOIteratorNext(iterator), service != 0 {
                 defer { IOObjectRelease(service) }
-                let address = ["BD_ADDR", "Address", "DeviceAddress", "Bluetooth Address", "BluetoothAddress", "SerialNumber"].lazy
-                    .compactMap { SystemBluetoothCatalog.normalize(property: value(service, $0)) }.first
-                if let address, body(service, address) { return } } } }
+                guard let properties = properties(service) else { continue }
+                let address = addressKeys.lazy.compactMap { SystemBluetoothCatalog.normalize(property: properties[$0]) }.first
+                if let address, body(properties, address) { return } } } }
 }
 enum BatteryReader {
     struct Levels { var single: Int?, left: Int?, right: Int?, casePercent: Int? = nil
@@ -183,17 +248,17 @@ enum BatteryReader {
     /// One registry walk per provider, preserving the original provider priority.
     static func allLevels(addresses: Set<String>? = nil) -> [String: Levels] {
         if addresses?.isEmpty == true { return [:] }; var result: [String: Levels] = [:]
-        BluetoothRegistry.visit(["AppleHSBluetoothDevice", "AppleDeviceManagementHIDEventService", "IOBluetoothObject"]) { service, key in
+        BluetoothRegistry.visit(BluetoothRegistry.batteryClasses) { properties, key in
             guard result[key] == nil, addresses?.contains(key) != false else { return false }
-            result[key] = read(service); return result.count == addresses?.count }
+            result[key] = read(properties); return result.count == addresses?.count }
         return result }
-    private static func read(_ service: io_registry_entry_t) -> Levels? {
-        let single = percent(service, "BatteryPercent") ?? percent(service, "BatteryPercentSingle") ?? percent(service, "BatteryPercentCombined")
-        let levels = Levels(single: single, left: percent(service, "BatteryPercentLeft"),
-            right: percent(service, "BatteryPercentRight"), casePercent: percent(service, "BatteryPercentCase"))
+    static func read(_ properties: NSDictionary) -> Levels? {
+        let single = percent(properties, "BatteryPercent") ?? percent(properties, "BatteryPercentSingle") ?? percent(properties, "BatteryPercentCombined")
+        let levels = Levels(single: single, left: percent(properties, "BatteryPercentLeft"),
+            right: percent(properties, "BatteryPercentRight"), casePercent: percent(properties, "BatteryPercentCase"))
         return levels.subtitle == nil ? nil : levels }
-    private static func percent(_ service: io_registry_entry_t, _ key: String) -> Int? {
-        guard let value = BluetoothRegistry.value(service, key) as? Int, (0...100).contains(value) else { return nil }; return value }
+    private static func percent(_ properties: NSDictionary, _ key: String) -> Int? {
+        guard let value = properties[key] as? Int, (0...100).contains(value) else { return nil }; return value }
 }
 /// The worker owns peripheral state, the lock protects levels, and the callback runs on the main actor.
 final class BLEBatteryMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, @unchecked Sendable {

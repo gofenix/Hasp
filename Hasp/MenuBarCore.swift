@@ -27,6 +27,25 @@ final class MenuBarTarget: @unchecked Sendable {
         AXUIElementSetMessagingTimeout(element, 0.3)
         return AXUIElementPerformAction(element, kAXPressAction as CFString) }
 }
+// Immutable attribute lists are shared by concurrent AX workers.
+struct AXKeys: @unchecked Sendable {
+    private let keys: CFArray
+    init(_ names: [String]) { keys = names as CFArray }
+    func read(_ element: AXUIElement) -> [AnyObject]? {
+        var raw: CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(element, keys, [], &raw) == .success,
+              let values = raw as? [AnyObject], values.count == CFArrayGetCount(keys) else { return nil }
+        return values
+    }
+    static func value(_ raw: AnyObject) -> AXValue? {
+        CFGetTypeID(raw) == AXValueGetTypeID() ? unsafeDowncast(raw, to: AXValue.self) : nil
+    }
+    static func error(_ raw: AnyObject) -> AXError? {
+        guard let value = value(raw), AXValueGetType(value) == .axError else { return nil }
+        var error = AXError.failure
+        return AXValueGetValue(value, .axError, &error) ? error : .failure
+    }
+}
 enum MenuBarCensus {
     static func nativeItemsHidden(owners: Set<String>, strips: [CGRect]) -> Bool? { nativeRenderedOwners(strips: strips)?.isDisjoint(with: owners) }
     static func nativeRenderedOwners(strips: [CGRect]) -> Set<String>? { nativeRenderedMenu(strips: strips)?.owners }
@@ -39,46 +58,96 @@ enum MenuBarCensus {
               let agent = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.MenuBarAgent").first else { return nil }
         let application = AXUIElementCreateApplication(agent.processIdentifier); AXUIElementSetMessagingTimeout(application, 0.1)
         guard let windows = attribute(application, kAXWindowsAttribute) as? [AXUIElement] else { return nil }
-        var result = NativeRenderedMenu(), budget = 512, covered = Set<Int>()
+        var covered = Set<Int>(), selected = [AXUIElement]()
+        for window in windows {
+            guard let bounds = axRect(window) else { return nil }
+            guard bounds.height <= 80, !bounds.isEmpty, strips.contains(where: { $0.intersects(bounds) }) else { continue }
+            covered.formUnion(strips.indices.filter { strips[$0].intersects(bounds) })
+            selected.append(window)
+        }
+        let roots = selected.map(Handle.init), agentPID = agent.processIdentifier
+        let walks = parallelMap(roots.count) { index in
+            walk(roots[index].element, agentPID: agentPID, strips: strips, inspect: inspectSystemExtras)
+        }
+        var result = NativeRenderedMenu()
+        // Resolve each PID once and deliver callbacks serially, in window order.
+        for walk in walks {
+            result.renderedPIDs.formUnion(walk.menu.renderedPIDs)
+            result.systemExtraIDs.formUnion(walk.menu.systemExtraIDs)
+            for (handle, id) in walk.items { onSystemItem?(agent, handle.element, id) }
+        }
+        guard walks.allSatisfy(\.valid), covered.count == strips.count else { return nil }
+        for pid in result.renderedPIDs {
+            if let bundle = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier { result.owners.insert(bundle) }
+        }
+        return result.owners.isEmpty ? nil : result
+    }
+    private static func parallelMap<T: Sendable>(_ count: Int, _ body: @Sendable (Int) -> T) -> [T] {
+        guard count > 1 else { return count == 0 ? [] : [body(0)] }
+        let results = Mutex(Array<T?>(repeating: nil, count: count))
+        DispatchQueue.concurrentPerform(iterations: count) { index in
+            let value = body(index)
+            results.withLock { $0[index] = value }
+        }
+        return results.withLock { $0.map { $0! } }
+    }
+    private static let basicKeys = AXKeys(["AXHidden", "AXFrame", kAXRoleAttribute, kAXChildrenAttribute])
+    private static let systemKeys = AXKeys(["AXHidden", "AXFrame", kAXRoleAttribute, kAXChildrenAttribute, kAXIdentifierAttribute])
+    private static let geometryKeys = AXKeys(["AXHidden", kAXPositionAttribute, kAXSizeAttribute])
+    // Each window handle is consumed by one worker. Buttons are used only after all walks join.
+    private struct Handle: @unchecked Sendable { let element: AXUIElement }
+    private struct Walk: Sendable {
+        var menu = NativeRenderedMenu(), items: [(Handle, String)] = [], valid = false
+    }
+    private static func walk(_ root: AXUIElement, agentPID: pid_t, strips: [CGRect], inspect: Bool) -> Walk {
+        var result = Walk(), budget = 512
+        let keys = inspect ? systemKeys : basicKeys
         func intersectsStrip(_ bounds: CGRect) -> Bool { !bounds.isEmpty && strips.contains { $0.intersects(bounds) } }
         func visit(_ element: AXUIElement, depth: Int, slot: CGRect?) -> Bool {
             guard depth <= 5, budget > 0 else { return false }; budget -= 1
-            var pid: pid_t = 0; guard AXUIElementGetPid(element, &pid) == .success else { return false }
-            if pid != agent.processIdentifier {
-                // Inactive-display AXApplication roots lack frames. Use the host slot's geometry.
+            var pid: pid_t = 0
+            guard AXUIElementGetPid(element, &pid) == .success else { return false }
+            if pid != agentPID {
+                // Inactive-display application roots inherit the host slot's geometry.
                 guard let bounds = slot ?? axRect(element) else { return false }
-                if intersectsStrip(bounds), result.renderedPIDs.insert(pid).inserted,
-                   let bundle = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier { result.owners.insert(bundle) }
-                return true }
-            if attribute(element, "AXHidden") as? Bool == true { return true }
-            let frame = axRect(element), bounds = frame ?? slot
-            if let role = attribute(element, kAXRoleAttribute) as? String, [kAXButtonRole, kAXMenuBarItemRole, kAXMenuButtonRole].contains(role) {
-                if inspectSystemExtras, role == kAXMenuBarItemRole, let bounds, intersectsStrip(bounds),
-                   let id = attribute(element, kAXIdentifierAttribute) as? String, id.hasPrefix("com.apple.menuextra.") {
-                    result.systemExtraIDs.insert(id)
-                    if let frame, intersectsStrip(frame) { onSystemItem?(agent, element, id) } }
-                return true }
-            let (children, error) = readAttribute(element, kAXChildrenAttribute)
-            if error == .attributeUnsupported || error == .noValue { return true }
-            guard error == .success, let elements = children as? [AXUIElement] else { return false }
-            return elements.allSatisfy { visit($0, depth: depth + 1, slot: bounds) } }
-        for window in windows {
-            guard let bounds = axRect(window) else { return nil }
-            guard bounds.height <= 80, intersectsStrip(bounds) else { continue }
-            covered.formUnion(strips.indices.filter { strips[$0].intersects(bounds) })
-            guard visit(window, depth: 0, slot: nil) else { return nil } }
-        // Check every strip and require a surviving owner before trusting the host.
-        return covered.count == strips.count && !result.owners.isEmpty ? result : nil }
+                if intersectsStrip(bounds) { result.menu.renderedPIDs.insert(pid) }
+                return true
+            }
+            guard let values = keys.read(element) else { return false }
+            if values[0] as? Bool == true { return true }
+            var rect = CGRect.zero
+            let frame = AXKeys.value(values[1]).flatMap { AXValueGetValue($0, .cgRect, &rect) ? rect : nil }
+            let bounds = frame ?? slot
+            if let role = values[2] as? String, role == kAXButtonRole || role == kAXMenuBarItemRole || role == kAXMenuButtonRole {
+                if inspect, role == kAXMenuBarItemRole, let bounds, intersectsStrip(bounds),
+                   let id = values[4] as? String, id.hasPrefix("com.apple.menuextra.") {
+                    result.menu.systemExtraIDs.insert(id)
+                    if let frame, intersectsStrip(frame) { result.items.append((Handle(element: element), id)) }
+                }
+                return true
+            }
+            if let error = AXKeys.error(values[3]) { return error == .attributeUnsupported || error == .noValue }
+            guard let children = values[3] as? [AXUIElement] else { return false }
+            return children.allSatisfy { visit($0, depth: depth + 1, slot: bounds) }
+        }
+        result.valid = visit(root, depth: 0, slot: nil)
+        return result
+    }
     static func visibleItemFrames(targets: [MenuBarTarget]) -> [CGRect]? {
-        guard isTrusted else { return nil }; var frames: [CGRect] = []
-        for target in targets {
-            let item = target.element; AXUIElementSetMessagingTimeout(item, 0.05)
-            if attribute(item, "AXHidden") as? Bool == true { continue }
-            guard let position = axValue(item, kAXPositionAttribute), let dimensions = axValue(item, kAXSizeAttribute) else { return nil }
+        guard isTrusted else { return nil }
+        let frames: [CGRect?] = parallelMap(targets.count) { index in
+            let item = targets[index].element
+            AXUIElementSetMessagingTimeout(item, 0.05)
+            guard let values = geometryKeys.read(item) else { return nil }
+            if values[0] as? Bool == true { return .zero }
             var origin = CGPoint.zero, size = CGSize.zero
-            guard AXValueGetValue(position, .cgPoint, &origin), AXValueGetValue(dimensions, .cgSize, &size) else { return nil }
-            if size.width > 0, size.height > 0 { frames.append(CGRect(origin: origin, size: size)) } }
-        return frames }
+            guard let position = AXKeys.value(values[1]), let dimensions = AXKeys.value(values[2]),
+                  AXValueGetValue(position, .cgPoint, &origin), AXValueGetValue(dimensions, .cgSize, &size) else { return nil }
+            return CGRect(origin: origin, size: size)
+        }
+        guard !frames.contains(nil) else { return nil }
+        return frames.compactMap { $0 }.filter { $0.size.width > 0 && $0.size.height > 0 }
+    }
     static func axRect(_ element: AXUIElement) -> CGRect? {
         guard let frame = axValue(element, "AXFrame") else { return nil }; var rect = CGRect.zero
         return AXValueGetValue(frame, .cgRect, &rect) ? rect : nil }
@@ -90,17 +159,43 @@ enum MenuBarCensus {
         return screens.map { CGRect(x: $0.frame.minX, y: top - $0.frame.maxY, width: $0.frame.width, height: 40) } }
     private static let iconCache = Mutex<[String: NSImage]>([:])
     private static let excluded: Set = ["com.apple.controlcenter", "app.hasp.menu", "com.apple.MenuBarAgent"]
+    private static let helpers: Set<String> = ["com.apple.loginwindow", "com.apple.coreservices.uiagent",
+        "com.apple.accessibility.universalAccessAuthWarn", "com.apple.backgroundtaskmanagement.agent"]
+    private struct Launch: Hashable {
+        let pid: pid_t, date: Date
+        init?(_ app: NSRunningApplication) {
+            guard let launch = app.launchDate else { return nil }
+            pid = app.processIdentifier; date = launch
+        }
+    }
+    private static let negatives = Mutex<[Launch: ContinuousClock.Instant]>([:])
     static func thirdPartyIcons(renderedPIDs: Set<pid_t>? = nil, recoverColdConnection: Bool = true) -> [MenuBarIcon] {
         guard isTrusted else { return [] }
         let apps = renderedPIDs.map { $0.sorted().compactMap(NSRunningApplication.init(processIdentifier:)) }
             ?? NSWorkspace.shared.runningApplications.filter { $0.activationPolicy != .prohibited }
-        let candidates = apps.filter { $0.bundleIdentifier.map { !excluded.contains($0) } ?? false }
+        let unscoped = renderedPIDs == nil, now = ContinuousClock.now
+        let candidates = apps.filter { app in
+            guard let bundle = app.bundleIdentifier, !excluded.contains(bundle) else { return false }
+            guard unscoped else { return true }
+            guard !helpers.contains(bundle), !bundle.hasPrefix("com.apple.WebKit.") else { return false }
+            guard !recoverColdConnection, let launch = Launch(app) else { return true }
+            return negatives.withLock { ($0[launch] ?? now) <= now }
+        }
         let inputName = candidates.contains { $0.bundleIdentifier == "com.apple.TextInputMenuAgent" } ? currentInputName() : nil
         let groups = Mutex(Array(repeating: [MenuBarIcon](), count: candidates.count)), timeouts = Mutex<[Int]>([])
         func scan(_ indices: [Int], timeout: Float, recordTimeout: Bool) {
             DispatchQueue.concurrentPerform(iterations: indices.count) { offset in
                 let index = indices[offset], app = candidates[index], items = statusItems(app, timeout: timeout)
                 if items.error == .cannotComplete && recordTimeout { timeouts.withLock { $0.append(index) } }
+                if unscoped, let launch = Launch(app) {
+                    negatives.withLock { cache in
+                        if !items.elements.isEmpty { cache[launch] = nil }
+                        else if items.error == .success || items.error == .noValue || items.error == .attributeUnsupported || (!recordTimeout && items.error == .cannotComplete) {
+                            if cache.count >= 512 { cache.removeAll(keepingCapacity: true) }
+                            cache[launch] = now + .seconds(10)
+                        }
+                    }
+                }
                 guard !items.elements.isEmpty else { return }
                 let icons = icons(for: app, items: items.elements, inputName: inputName, timeout: timeout)
                 groups.withLock { $0[index] = icons } } }
@@ -162,41 +257,46 @@ enum MenuBarCensus {
         case "com.apple.menuextra.sound": "Sound"
         case "com.apple.menuextra.focusmode": "FocusModes"
         default: nil } }
-    private static func hostedSystemTargets() -> [String: MenuBarTarget] {
-        guard #available(macOS 27, *) else { return [:] }
+    static func activeDisplayStrips() -> [CGRect] {
         // CG display bounds and AX frames both use a top-left origin, including on secondary displays.
         var count: UInt32 = 0
-        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return [:] }
+        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return [] }
         var displays = [CGDirectDisplayID](repeating: 0, count: Int(count))
-        guard CGGetActiveDisplayList(UInt32(displays.count), &displays, &count) == .success else { return [:] }
-        let strips = displays.prefix(Int(count)).map { id in
+        guard CGGetActiveDisplayList(UInt32(displays.count), &displays, &count) == .success else { return [] }
+        return displays.prefix(Int(count)).map { id in
             let bounds = CGDisplayBounds(id)
             return CGRect(x: bounds.minX, y: bounds.minY, width: bounds.width, height: 40) }
+    }
+    static func hostSnapshot() -> (menu: NativeRenderedMenu?, targets: [String: MenuBarTarget]) {
+        guard #available(macOS 27, *), isTrusted else { return (nil, [:]) }
         var targets: [String: MenuBarTarget] = [:]
         // A single visible item suffices for handoff even when another display's census is incomplete.
-        _ = nativeRenderedMenu(strips: strips, inspectSystemExtras: true) { agent, element, id in
+        let menu = nativeRenderedMenu(strips: activeDisplayStrips(), inspectSystemExtras: true) { agent, element, id in
             guard let key = hostedModule(identifier: id), targets[key] == nil else { return }
             let target = MenuBarTarget(app: agent, element: element, systemModule: key)
             if target.canPress { targets[key] = target } }
-        return targets }
-    static func systemTargets() -> [String: MenuBarTarget] {
-        guard isTrusted else { return [:] }
-        let hosted = hostedSystemTargets()
-        if hosted.count == systemMatches.count { return hosted }
+        return (menu, targets)
+    }
+    static func systemTargets(hosted: [String: MenuBarTarget]? = nil, needed: Set<String>? = nil) -> [String: MenuBarTarget] {
+        guard isTrusted, needed?.isEmpty != true else { return [:] }
+        let hosted = hosted ?? hostSnapshot().targets
+        let missing = systemMatches.filter { hosted[$0.key] == nil && (needed?.contains($0.key) ?? true) }
+        guard !missing.isEmpty else { return hosted }
         let apps = ["com.apple.controlcenter", "com.apple.systemuiserver"].flatMap { NSRunningApplication.runningApplications(withBundleIdentifier: $0) }
         let groups = Mutex(Array(repeating: [String: MenuBarTarget](), count: apps.count))
         DispatchQueue.concurrentPerform(iterations: apps.count) { index in
             let app = apps[index]; var matches: [String: MenuBarTarget] = [:]
             for item in statusItems(app, timeout: 0.03).elements {
+                if matches.count == missing.count { break }
                 AXUIElementSetMessagingTimeout(item, 0.03)
                 let values = strings(item, [kAXIdentifierAttribute, kAXDescriptionAttribute, kAXTitleAttribute, kAXHelpAttribute])
                 let identifier = values.first.flatMap { $0 }?.lowercased() ?? "", labels = values.dropFirst().compactMap { $0 }.joined(separator: " ")
-                for rule in systemMatches where matches[rule.key] == nil {
+                for rule in missing where matches[rule.key] == nil {
                     if rule.ids.contains(where: { identifier.contains($0) }) || rule.labels.contains(where: { labels.localizedCaseInsensitiveContains($0) }) {
                         matches[rule.key] = MenuBarTarget(app: app, element: item, systemModule: rule.key) } } }
             groups.withLock { $0[index] = matches } }
         return groups.withLock { $0.reduce(into: hosted) { $0.merge($1) { first, _ in first } } } }
-    static func systemTarget(_ key: String) -> MenuBarTarget? { systemTargets()[key] }
+    static func systemTarget(_ key: String) -> MenuBarTarget? { systemTargets(needed: [key])[key] }
     static func refreshSystemIcon(_ icon: MenuBarIcon, target: MenuBarTarget?) -> MenuBarIcon {
         var result = icon; result.target = target
         if let target { result.status = statusText(target.element, name: icon.name, timeout: 0.03) }
@@ -223,6 +323,40 @@ enum MenuBarCensus {
         guard let source = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(), let raw = TISGetInputSourceProperty(source, key) else { return nil }
         let value = Unmanaged<CFString>.fromOpaque(raw).takeUnretainedValue() as String
         return localizedName && value.isEmpty ? nil : value }
+}
+private final class WiFiStatusCache: NSObject, CWEventDelegate, @unchecked Sendable {
+    private static let shared = WiFiStatusCache()
+    static func current() -> String? {
+        if Thread.isMainThread {
+            DispatchQueue.global(qos: .userInitiated).async { _ = shared.status() }
+            return nil
+        }
+        return shared.status()
+    }
+    private let client = CWWiFiClient.shared()
+    // Delegate callbacks never wait for CoreWLAN reads, even if delivered during an XPC call.
+    private let generation = Atomic<UInt64>(0)
+    private let state = Mutex<(interface: CWInterface?, text: String?, expiry: ContinuousClock.Instant, generation: UInt64)>((nil, nil, .now, 0))
+    private override init() {
+        super.init()
+        client.delegate = self
+        try? client.startMonitoringEvent(with: .powerDidChange)
+        try? client.startMonitoringEvent(with: .ssidDidChange)
+    }
+    func powerStateDidChangeForWiFiInterface(withName name: String) { invalidate() }
+    func ssidDidChangeForWiFiInterface(withName name: String) { invalidate() }
+    private func invalidate() { _ = generation.wrappingAdd(1, ordering: .relaxed) }
+    private func status() -> String? {
+        state.withLock { cache in
+            let observed = generation.load(ordering: .relaxed)
+            if cache.generation == observed, cache.expiry > .now { return cache.text }
+            cache.generation = observed
+            if cache.interface == nil { cache.interface = client.interface() }
+            cache.text = cache.interface.map { $0.powerOn() ? ($0.ssid() ?? "Wi-Fi 已开启") : "Wi-Fi 已关闭" }
+            cache.expiry = .now + .seconds(5)
+            return cache.text
+        }
+    }
 }
 enum MenuBarPrefs {
     private static let preferences = PreferenceStore(domain: "com.apple.controlcenter"), backupKey = "hasp.menuBarFoldBackup"
@@ -288,8 +422,10 @@ enum MenuBarPrefs {
         else if preservingActiveDefaults && activeDefaults.contains(module) { backup.unsetOnRestore = (backup.unsetOnRestore ?? []).union([module]) } }
     private static func applyHidden(_ backup: Backup) { backup.hideModules(using: preferences); setBento(visible: false, for: backup) }
     private static func setBento(visible: Bool, for backup: Backup) { if backup.bentoVisible { preferences.apply(["NSStatusItem Visible BentoBox": visible], currentHost: false) } }
-    static func shownSystemIcons() -> [MenuBarIcon] {
-        let icons = queue.sync { systemIconPlaceholders() }, targets = MenuBarCensus.systemTargets()
+    static func shownSystemIcons() -> [MenuBarIcon] { shownSystemIcons(precomputedTargets: nil) }
+    static func shownSystemIcons(precomputedTargets: [String: MenuBarTarget]?) -> [MenuBarIcon] {
+        let icons = queue.sync { systemIconPlaceholders() }
+        let targets = MenuBarCensus.systemTargets(hosted: precomputedTargets, needed: Set(icons.map(systemKey)))
         return icons.map { refreshSystemIcon($0, target: targets[systemKey($0)]) } }
     private static func systemIconPlaceholders() -> [MenuBarIcon] {
         preferences.refresh(); return systemIconPlaceholders(backup: load()) { preferences.integer($0) } }
@@ -301,15 +437,16 @@ enum MenuBarPrefs {
     private static func systemKey(_ icon: MenuBarIcon) -> String { String(icon.id.dropFirst("system.".count)) }
     static func refreshSystemIcon(_ icon: MenuBarIcon) -> MenuBarIcon { refreshSystemIcon(icon, target: MenuBarCensus.systemTarget(systemKey(icon))) }
     private static func refreshSystemIcon(_ icon: MenuBarIcon, target: MenuBarTarget?) -> MenuBarIcon {
-        var result = MenuBarCensus.refreshSystemIcon(icon, target: target)
+        var result = icon
+        result.target = target
         switch icon.id {
-        case "system.WiFi":
-            result.symbol = "wifi"
-            if let interface = CWWiFiClient.shared().interface() { result.status = interface.powerOn() ? (interface.ssid() ?? "Wi-Fi 已开启") : "Wi-Fi 已关闭" }
-        case "system.Battery": result.symbol = "battery.100percent"; result.status = batteryStatus() ?? result.status
-        case "system.Sound": result.symbol = "speaker.wave.2"; result.status = AudioOutputService.volumeDescription() ?? result.status
-        case "system.FocusModes": result.symbol = "moon"
-        default: break }
+        case "system.WiFi": result.symbol = "wifi"; result.status = WiFiStatusCache.current()
+        case "system.Battery": result.symbol = "battery.100percent"; result.status = batteryStatus()
+        case "system.Sound": result.symbol = "speaker.wave.2"; result.status = AudioOutputService.volumeDescription()
+        case "system.FocusModes": result.symbol = "moon"; result.status = nil
+        default: result.status = nil
+        }
+        if result.status == nil { result.status = MenuBarCensus.refreshSystemIcon(icon, target: target).status }
         result.target = result.target ?? icon.target; return result }
     private static func batteryStatus() -> String? {
         guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
@@ -348,16 +485,23 @@ enum MenuBarPinKey {
 enum MenuBarSearch {
     static func ordered(_ icons: [MenuBarIcon], pinnedKeys: Set<String>, recentKeys: [String]) -> [MenuBarIcon] {
         let ranks = Dictionary(recentKeys.enumerated().map { ($0.element, $0.offset) }) { first, _ in first }
-        return icons.filter { !pinnedKeys.contains(MenuBarPinKey.stableKey(for: $0)) }.sorted {
-            (ranks[MenuBarPinKey.stableKey(for: $0)] ?? .max) < (ranks[MenuBarPinKey.stableKey(for: $1)] ?? .max) } }
+        return icons.compactMap { icon -> (icon: MenuBarIcon, rank: Int)? in
+            let key = MenuBarPinKey.stableKey(for: icon)
+            return pinnedKeys.contains(key) ? nil : (icon, ranks[key] ?? .max)
+        }.sorted { $0.rank < $1.rank }.map(\.icon)
+    }
     static func filter(_ icons: [MenuBarIcon], query: String) -> [MenuBarIcon] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return icons }
-        func fold(_ value: String) -> String { value.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current) }
-        let foldedQuery = fold(trimmed)
+        let locale = Locale.current
+        func matches(_ value: String?) -> Bool {
+            value?.range(of: trimmed, options: [.caseInsensitive, .diacriticInsensitive], locale: locale) != nil
+        }
         return icons.filter { icon in
-            let fields = [icon.name, icon.status, icon.target?.bundleIdentifier, MenuBarPinKey.stableKey(for: icon)]
-            return fields.compactMap { $0 }.contains { !$0.isEmpty && fold($0).contains(foldedQuery) } } }
+            matches(icon.name) || matches(icon.status) || matches(icon.target?.bundleIdentifier)
+                || matches(MenuBarPinKey.stableKey(for: icon))
+        }
+    }
 }
 enum MenuBarCompatibility: String {
     case legacy26, native27, unavailable
@@ -431,11 +575,12 @@ enum MenuBarFoldBatch {
     var isTrusted: () -> Bool, requestAccess: () -> Void
     var waitsForLayout = false, refreshesAfterTransition = true
     nonisolated static func census(recoverColdConnection: Bool = true) async -> (apps: [MenuBarIcon], system: [MenuBarIcon], appMs: Double) {
-        async let apps = timedThirdPartyScan(recoverColdConnection: recoverColdConnection)
-        async let system = MenuBarPrefs.shownSystemIcons()
+        let host = MenuBarCensus.hostSnapshot()
+        async let apps = timedThirdPartyScan(renderedPIDs: host.menu?.renderedPIDs, recoverColdConnection: recoverColdConnection)
+        async let system = MenuBarPrefs.shownSystemIcons(precomputedTargets: host.targets)
         let (icons, ms) = await apps; return (icons, await system, ms) }
-    private nonisolated static func timedThirdPartyScan(recoverColdConnection: Bool) async -> ([MenuBarIcon], Double) {
-        let start = DispatchTime.now().uptimeNanoseconds, icons = MenuBarCensus.thirdPartyIcons(recoverColdConnection: recoverColdConnection)
+    private nonisolated static func timedThirdPartyScan(renderedPIDs: Set<pid_t>?, recoverColdConnection: Bool) async -> ([MenuBarIcon], Double) {
+        let start = DispatchTime.now().uptimeNanoseconds, icons = MenuBarCensus.thirdPartyIcons(renderedPIDs: renderedPIDs, recoverColdConnection: recoverColdConnection)
         return (icons, Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000) }
     static var live: Self {
         let isV27 = ProcessInfo.processInfo.operatingSystemVersion.majorVersion == 27

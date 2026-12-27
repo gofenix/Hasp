@@ -1,33 +1,52 @@
 import AppKit
 import SwiftUI
+/// Each child observes only its own audio state, so dragging the volume leaves the device rows alone.
 struct SoundSection: View {
     let model: AppModel
-    private var state: AudioState
-    @State private var expanded: Bool
-    init(model: AppModel, initiallyExpanded: Bool = false) {
-        self.model = model; state = model.audioState
-        _expanded = State(initialValue: initiallyExpanded) }
+    var initiallyExpanded = false
     var body: some View {
-        let available = state.outputs.filter { !$0.isInPairedGroup }, paired = state.outputs.filter(\.isInPairedGroup)
-        let featured = paired.first { $0.id == state.recentHeadphoneID } ?? paired.first
         VStack(alignment: .leading, spacing: 0) {
             PanelSectionTitle(title: "声音")
-            if let volume = state.volume, volume.canAdjustVolume || volume.canMute {
-                VolumeControlRow(volume: volume, onSetVolume: model.setOutputVolume, onToggleMute: model.toggleOutputMute)
-                    .padding(.bottom, 5) }
-            if available.isEmpty { panelNote("没有可用的输出").padding(.vertical, 10) }
-            ForEach(available, content: row)
-            if let featured {
-                row(featured)
-                let more = paired.filter { $0.id != featured.id }
-                if !more.isEmpty {
-                    PanelDisclosure(title: "更多耳机 · \(more.count)", expanded: $expanded) { ForEach(more, content: row) } } }
-            if !state.audioInputs.isEmpty {
-                Divider().opacity(0.55).padding(.vertical, 4)
-                AudioInputRow(inputs: state.audioInputs, lockedUID: state.lockedInputUID, lockedName: state.lockedInputName,
-                              onSelect: model.selectAudioInput, onToggleLock: model.toggleLockCurrentAudioInput)
-                if state.inputLockPaused { panelSecondaryText("麦克风切换过于频繁，已暂停自动锁定").padding(.leading, PanelLayout.textInset) }
-            } } }
+            SoundVolumeSubSection(model: model)
+            SoundOutputsSubSection(model: model, initiallyExpanded: initiallyExpanded)
+            SoundInputSubSection(model: model) } } }
+struct SoundVolumeSubSection: View {
+    let model: AppModel
+    var body: some View {
+        if let volume = model.audioState.volume, volume.canAdjustVolume || volume.canMute {
+            VolumeControlRow(volume: volume, onSetVolume: model.setOutputVolume, onToggleMute: model.toggleOutputMute)
+                .padding(.bottom, 5) } } }
+struct SoundInputSubSection: View {
+    let model: AppModel
+    var body: some View {
+        let state = model.audioState
+        if !state.audioInputs.isEmpty {
+            Divider().opacity(0.55).padding(.vertical, 4)
+            AudioInputRow(inputs: state.audioInputs, lockedUID: state.lockedInputUID, lockedName: state.lockedInputName,
+                          onSelect: model.selectAudioInput, onToggleLock: model.toggleLockCurrentAudioInput)
+            if state.inputLockPaused { panelSecondaryText("麦克风切换过于频繁，已暂停自动锁定").padding(.leading, PanelLayout.textInset) } } } }
+struct SoundOutputsSubSection: View {
+    let model: AppModel
+    @State private var expanded: Bool
+    init(model: AppModel, initiallyExpanded: Bool = false) {
+        self.model = model; _expanded = State(initialValue: initiallyExpanded) }
+    private var groups: (available: [OutputItem], featured: OutputItem?, more: [OutputItem]) {
+        var available: [OutputItem] = [], paired: [OutputItem] = [], recentIndex = 0
+        let recentID = model.audioState.recentHeadphoneID
+        for item in model.audioState.outputs {
+            if !item.isInPairedGroup { available.append(item); continue }
+            if item.id == recentID { recentIndex = paired.count }
+            paired.append(item) }
+        let featured = paired.isEmpty ? nil : paired.remove(at: recentIndex)
+        return (available, featured, paired) }
+    var body: some View {
+        let (available, featured, more) = groups
+        if available.isEmpty { panelNote("没有可用的输出").padding(.vertical, 10) }
+        ForEach(available, content: row)
+        if let featured {
+            row(featured)
+            if !more.isEmpty {
+                PanelDisclosure(title: "更多耳机 · \(more.count)", expanded: $expanded) { ForEach(more, content: row) } } } }
     private func row(_ item: OutputItem) -> some View {
         SoundOutputRow(item: item, onUse: { model.activateOutput(item) },
                        onDisconnect: { model.disconnectOutput(item) }) } }
@@ -276,14 +295,24 @@ private struct NativeHeaderIconButton: NSViewRepresentable {
         button.setButtonType(.momentaryPushIn); button.setAccessibilityLabel(config.label)
         button.setAccessibilityIdentifier(config.identifier); return button }
     func updateNSView(_ button: NSButton, context: Context) {
-        context.coordinator.action = config.action; button.image = image; button.isEnabled = config.enabled
-        button.contentTintColor = config.highlighted ? .labelColor : .secondaryLabelColor; button.toolTip = config.help
-        if let value = config.accessibilityValue { button.setAccessibilityValue(value) } }
+        let old = context.coordinator.applied
+        context.coordinator.action = config.action; context.coordinator.applied = config
+        if old?.symbol != config.symbol || old?.pointSize != config.pointSize { button.image = image }
+        if old?.enabled != config.enabled { button.isEnabled = config.enabled }
+        if old?.highlighted != config.highlighted { button.contentTintColor = config.highlighted ? .labelColor : .secondaryLabelColor }
+        if old?.help != config.help { button.toolTip = config.help }
+        if let value = config.accessibilityValue, old?.accessibilityValue != value { button.setAccessibilityValue(value) } }
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSButton, context: Context) -> CGSize? { .init(width: 28, height: 28) }
+    private struct SymbolKey: Hashable { var name: String, pointSize: CGFloat }
+    private static var symbols: [SymbolKey: NSImage] = [:]
     private var image: NSImage {
-        NSImage(systemSymbolName: config.symbol, accessibilityDescription: nil)!
-            .withSymbolConfiguration(.init(pointSize: config.pointSize, weight: .medium))! }
+        let key = SymbolKey(name: config.symbol, pointSize: config.pointSize)
+        if let cached = Self.symbols[key] { return cached }
+        let image = NSImage(systemSymbolName: config.symbol, accessibilityDescription: nil)!
+            .withSymbolConfiguration(.init(pointSize: config.pointSize, weight: .medium))!
+        Self.symbols[key] = image; return image }
     @MainActor final class Coordinator: NSObject {
+        var applied: HeaderIconButton?
         var action: () -> Void
         init(_ action: @escaping () -> Void) { self.action = action }
         @objc func press() { action() } } }
@@ -301,7 +330,8 @@ struct AppearanceSelector: NSViewRepresentable {
         control.setAccessibilityLabel("外观模式"); return control }
     func updateNSView(_ control: NSSegmentedControl, context: Context) {
         context.coordinator.onSelect = onSelect
-        control.selectedSegment = AppearanceChoice.allCases.firstIndex(of: selection) ?? 0 }
+        let index = AppearanceChoice.allCases.firstIndex(of: selection) ?? 0
+        if control.selectedSegment != index { control.selectedSegment = index } }
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSSegmentedControl, context: Context) -> CGSize? {
         CGSize(width: proposal.width ?? PanelLayout.contentWidth, height: 26) }
     @MainActor final class Coordinator: NSObject {
@@ -398,15 +428,20 @@ struct PanelIcon: View {
                     .frame(width: PanelLayout.iconSize, height: PanelLayout.iconSize) }
         }.frame(width: PanelLayout.iconSize, height: PanelLayout.iconSize).accessibilityHidden(true) } }
 enum HaspGlyph {
-    static var path: CGPath {
+    static var path: CGPath { cachedPath }
+    // An immutable copy, safe to read from any thread. Image drawing handlers are not tied to the main actor.
+    private nonisolated(unsafe) static let cachedPath: CGPath = {
         let path = CGMutablePath()
         path.addRoundedRect(in: CGRect(x: 1, y: 3, width: 14, height: 2), cornerWidth: 1, cornerHeight: 1)
         path.addEllipse(in: CGRect(x: 2, y: 1, width: 6, height: 6))
         path.addRoundedRect(in: CGRect(x: 1, y: 11, width: 14, height: 2), cornerWidth: 1, cornerHeight: 1)
         path.addEllipse(in: CGRect(x: 8, y: 9, width: 6, height: 6))
-        return path }
-    static var menuBarImage: NSImage { menuBarImage(activeBadge: false) }
-    static func menuBarImage(activeBadge: Bool) -> NSImage {
+        return path.copy()! }()
+    private static let plainMenuBarImage = makeMenuBarImage(activeBadge: false)
+    private static let badgedMenuBarImage = makeMenuBarImage(activeBadge: true)
+    static var menuBarImage: NSImage { plainMenuBarImage }
+    static func menuBarImage(activeBadge: Bool) -> NSImage { activeBadge ? badgedMenuBarImage : plainMenuBarImage }
+    private static func makeMenuBarImage(activeBadge: Bool) -> NSImage {
         let image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { _ in
             guard let context = NSGraphicsContext.current?.cgContext else { return false }
             context.saveGState(); context.translateBy(x: 1, y: 1)

@@ -94,17 +94,21 @@ private struct InputDeviceSection: View {
     @Environment(AppModel.self) private var model
     @State private var otherDevicesExpanded: Bool
     init(initiallyExpanded: Bool) { _otherDevicesExpanded = State(initialValue: initiallyExpanded) }
+    private var groups: (primary: [DeviceItem], other: [DeviceItem]) {
+        var primary: [DeviceItem] = [], other: [DeviceItem] = []
+        for item in model.inputs { if item.kind == .other { other.append(item) } else { primary.append(item) } }
+        return (primary, other) }
     var body: some View { PanelSection(title: "键盘与鼠标") {
             if model.bluetoothGate == .ready {
-                deviceSection(items: model.inputs.filter { $0.kind != .other }, empty: "没有已配对的键盘或鼠标")
-                otherDevices
+                let (primary, other) = groups
+                deviceSection(items: primary, empty: "没有已配对的键盘或鼠标")
+                otherDevices(other)
             } else { bluetoothGate } } }
     private var bluetoothGate: some View { VStack(alignment: .leading, spacing: 8) {
             Text(model.bluetoothGate == .denied ? "需要允许使用蓝牙" : "尚未申请蓝牙权限").font(.system(size: 13)).foregroundStyle(.secondary)
             Button("查看权限与访问…") { model.openPermissions() }.buttonStyle(.plain)
         }.frame(maxWidth: .infinity, alignment: .leading).padding(.leading, PanelLayout.textInset).padding(.vertical, 10) }
-    @ViewBuilder private var otherDevices: some View {
-        let items = model.inputs.filter { $0.kind == .other }
+    @ViewBuilder private func otherDevices(_ items: [DeviceItem]) -> some View {
         if !items.isEmpty {
             PanelDisclosure(title: "其他已配对设备 · \(items.count)", expanded: $otherDevicesExpanded) {
                 deviceSection(items: items, empty: "") } } }
@@ -113,6 +117,7 @@ private struct InputDeviceSection: View {
         else { VStack(spacing: 0) { ForEach(items) { item in DeviceRow(item: item) { model.toggleDevice(item, on: $0) } } } }
     } }
 private struct FoldedMenuSection: View {
+    private static let stripColumns = Array(repeating: GridItem(.flexible(), spacing: 4), count: 8)
     @Environment(AppModel.self) private var model
     @State private var foldedAppsExpanded: Bool
     @FocusState private var searchFieldFocused: Bool
@@ -188,7 +193,7 @@ private struct FoldedMenuSection: View {
         .padding(.bottom, 4) }
     private func foldedIconStrip(_ icons: [MenuBarIcon]) -> some View {
         GlassEffectContainer(spacing: 4) {
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 8), spacing: 4) {
+            LazyVGrid(columns: Self.stripColumns, spacing: 4) {
                 ForEach(icons.prefix(8)) { icon in
                     iconButton(icon, allowsUnpinning: false) {
                         PanelIcon(symbol: icon.symbol, image: icon.image, active: true)
@@ -333,9 +338,11 @@ struct SettingsView: View {
                         }.controlSize(.small) } } }
             if hotKeyCapture.errorAction == action, let message = hotKeyCapture.errorMessage {
                 Text(message).font(.caption).foregroundStyle(.secondary) } } }
+    private static let gregorian = Calendar(identifier: .gregorian)
     private func scheduleDate(_ get: @escaping () -> Int, set: @escaping (Int) -> Void) -> Binding<Date> {
         Binding(get: {
-            var calendar = Calendar(identifier: .gregorian); calendar.timeZone = .current
+            var calendar = Self.gregorian
+            if calendar.timeZone != .current { calendar.timeZone = .current }
             return calendar.startOfDay(for: Date()).addingTimeInterval(TimeInterval(get() * 60))
         }, set: { set(Solar.minuteOfDay($0, timeZone: .current)) }) } }
 struct SettingsLayout<Content: View>: View {
@@ -407,6 +414,10 @@ struct PermissionSettingsView: View {
     init(center: PermissionCenter, initiallyExpanded: Bool = false, bundleURL: URL = Bundle.main.bundleURL) {
         self.center = center; self.bundleURL = bundleURL
         _helpExpanded = State(initialValue: initiallyExpanded) }
+    private static var bundleIcons: [String: NSImage] = [:]
+    private static func bundleIcon(at path: String) -> NSImage {
+        if let cached = bundleIcons[path] { return cached }
+        let icon = NSWorkspace.shared.icon(forFile: path); bundleIcons[path] = icon; return icon }
     var body: some View { VStack(spacing: 0) {
             ScrollView { VStack(alignment: .leading, spacing: 18) {
                     PanelModule {
@@ -468,7 +479,7 @@ struct PermissionSettingsView: View {
             Text("点击对应权限的「申请授权」或「打开设置」。系统列表中没有 Hasp 时，可将下方图标拖入列表，或点「+」添加。")
             HStack(spacing: 10) {
                 Label { Text("Hasp.app").fontWeight(.medium) } icon: {
-                    Image(nsImage: NSWorkspace.shared.icon(forFile: bundleURL.path)).resizable().frame(width: 28, height: 28)
+                    Image(nsImage: Self.bundleIcon(at: bundleURL.path)).resizable().frame(width: 28, height: 28)
                 }.onDrag { NSItemProvider(object: bundleURL as NSURL) }
                 .help("将 Hasp 拖入辅助功能或完全磁盘访问列表").accessibilityHint("可拖入系统设置的权限列表")
                 Spacer(minLength: 8)

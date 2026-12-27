@@ -103,10 +103,16 @@ final class VisibilityFixture: MenuBarVisibilityStorage {
         precondition(incremental.states.values.allSatisfy { $0 } && incremental.locations.isEmpty)
         // Fail the cleanup write. The first write must already show the parent and child.
         let interrupted = VisibilityFixture(initial)
-        let engine = MenuBarVisibilityTransaction(storage: interrupted)
+        var waited = false
+        let engine = MenuBarVisibilityTransaction(storage: interrupted) { targets in
+            precondition(targets == [parent] && interrupted.states[parent] == true)
+            precondition(interrupted.locations == fold.additions && !interrupted.originals.isEmpty)
+            waited = true
+        }
         try engine.stage(fold); try engine.commit(fold)
         interrupted.failWriteNumber = interrupted.writes + 2
         fails({ try engine.restore() }, .command)
+        precondition(waited)
         precondition(try! rows(interrupted.data) == rows(records([key(child), location])))
         precondition(interrupted.originals == [parent: true] && interrupted.locations == fold.additions)
         try MenuBarVisibilityTransaction(storage: interrupted).restore()
@@ -171,7 +177,42 @@ final class VisibilityFixture: MenuBarVisibilityStorage {
             toggle.toggle(); return toggle ? partial : full
         }, wait: {}) }, .unreadableLayout)
     }
+    static func testVisibilityGate() {
+        typealias Sample = MenuBarCensus.NativeRenderedMenu
+        let helper = Sample(owners: ["helper"], renderedPIDs: [2])
+        let parent = Sample(owners: ["parent", "helper"], renderedPIDs: [1, 2])
+        let restarted = Sample(owners: parent.owners, renderedPIDs: [3, 2])
+        func run(_ samples: [Sample?], required: Set<String> = ["parent"], early: Bool) -> Double {
+            var clock = 0.0, index = 0
+            let ok = NativeMenuBarVisibilityStorage.waitForVisibility(required, read: {
+                defer { index += 1 }
+                return samples[min(index, samples.count - 1)]
+            }, now: { clock }, sleep: { clock += $0 })
+            precondition(ok == early)
+            precondition(early ? (0.12..<1.3).contains(clock) : clock >= 1.3)
+            return clock
+        }
+        _ = run([helper], early: false)
+        _ = run([parent], required: ["parent", "other"], early: false)
+        _ = run([parent, parent, nil], early: false)
+        precondition(run([parent, parent, nil, parent], early: true) >= 0.24)
+        precondition(run([parent, nil, nil, parent], early: true) >= 0.24)
+        var elapsed = 0.0, reads = 0
+        let visible = NativeMenuBarVisibilityStorage.waitForVisibility(["parent"], read: {
+            reads += 1
+            return nil
+        }, now: { elapsed }, sleep: { elapsed += $0 })
+        precondition(!visible && elapsed == 1.3 && (32...33).contains(reads))
+        precondition(ModernMenuBarFold.confirmationInterval(elapsedMs: 80, allStillVisible: true) == 0.05)
+        precondition(ModernMenuBarFold.confirmationInterval(elapsedMs: 80, allStillVisible: false) == 0.005)
+        precondition(ModernMenuBarFold.confirmationInterval(elapsedMs: 500, allStillVisible: true) == 0.02)
+        _ = run([parent, helper], early: false)
+        _ = run([parent], early: true)
+        precondition(run([parent, parent, restarted, helper, parent], early: true) >= 0.28)
+        precondition(run([parent, parent, restarted], early: true) >= 0.20)
+    }
     static func main() throws {
+        testVisibilityGate()
         try testColdMenu()
         try testResidualGroup()
         let rows: [Any] = [key("com.example.magpie"), ["isAllowed": true, "location": ["unknown": 6], "extra": "preserve"],

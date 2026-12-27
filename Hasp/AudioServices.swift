@@ -1,6 +1,7 @@
 import AudioToolbox
 import CoreAudio
 import Foundation
+import Synchronization
 struct ListedInput: Identifiable, Equatable, Sendable {
     var uid: String, name: String, transport: UInt32, isCurrent: Bool; var id: String { uid }
 }
@@ -12,12 +13,11 @@ enum AudioOutputService {
     static func select(uid: String) -> Bool { CoreAudioHAL.select(uid: uid, direction: .output) }
     static func volumeState() -> OutputVolumeState? { volumeState(for: currentOutputID()) }
     fileprivate static func volumeState(for device: AudioDeviceID, knownUID: String? = nil) -> OutputVolumeState? {
-        guard device != 0 else { return nil }; let uid = knownUID ?? CoreAudioHAL.uid(device)
-        guard !uid.isEmpty else { return nil }; let volumeRead = readVolume(device)
-        let muteRead = readMuted(device); let canAdjust = volumeProperties.contains { CoreAudioHAL.isSettable(device, $0) }
-        let canMute = muteProperties.contains { CoreAudioHAL.isSettable(device, $0) }
-        guard volumeRead != nil || muteRead != nil || canAdjust || canMute else { return nil }
-        return .init(deviceUID: uid, volume: volumeRead ?? 0, muted: muteRead ?? false, canAdjustVolume: canAdjust, canMute: canMute) }
+        guard device != 0 else { return nil }; let uid = knownUID ?? CoreAudioHAL.metadata(device).uid
+        guard !uid.isEmpty else { return nil }; let (volume, muted, controls) = readLevels(device)
+        guard volume != nil || muted != nil || controls.canAdjustVolume || controls.canMute else { return nil }
+        return .init(deviceUID: uid, volume: volume ?? 0, muted: muted ?? false,
+                     canAdjustVolume: controls.canAdjustVolume, canMute: controls.canMute) }
     static func setVolume(_ scalar: Float, forUID uid: String) -> Bool {
         guard let device = currentOutput(matching: uid) else { return false }
         return write(device, properties: volumeProperties, value: max(0, min(1, scalar))) }
@@ -27,28 +27,47 @@ enum AudioOutputService {
     private static func currentOutput(matching uid: String) -> AudioDeviceID? { let device = currentOutputID()
         guard device != 0, CoreAudioHAL.uid(device) == uid, currentOutputID() == device else { return nil }; return device }
     static func volumeDescription() -> String? { let device = currentOutputID(); guard device != 0 else { return nil }
-        if readMuted(device) == true { return "已静音" }
-        if let volume = readVolume(device) { return "音量 \(Int((max(0, min(1, volume)) * 100).rounded()))%" }
+        let (volume, muted, _) = readLevels(device); if muted == true { return "已静音" }
+        if let volume { return "音量 \(Int((volume * 100).rounded()))%" }
         let name = CoreAudioHAL.name(device); return name.isEmpty ? nil : name }
+    /// `onVolumeChanged` replaces `onChange` for events that only concern volume or mute.
+    /// It follows `onChange` because Swift 6 matches trailing closures from the front.
     static func startWatching(onDevicesChanged: @escaping @MainActor @Sendable () -> Void = {},
-                              _ onChange: @escaping @MainActor @Sendable () -> Void) {
-        watch.queue.async { watch.callbacks.append((onChange, onDevicesChanged)); watch.rebind() } }
+                              _ onChange: @escaping @MainActor @Sendable () -> Void,
+                              onVolumeChanged: (@MainActor @Sendable () -> Void)? = nil) {
+        watch.queue.async { watch.callbacks.append((onChange, onDevicesChanged, onVolumeChanged)); watch.rebind() } }
     static func stopWatching(completion: @escaping @MainActor @Sendable () -> Void) { watch.queue.async { watch.stop()
             DispatchQueue.main.async { completion() } } }
     private static func currentOutputID() -> AudioDeviceID { CoreAudioHAL.current(.output) }
     private static let volumeProperties = [CoreAudioHAL.address(kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
         scope: kAudioDevicePropertyScopeOutput)] + channelAddresses(kAudioDevicePropertyVolumeScalar)
     private static let muteProperties = channelAddresses(kAudioDevicePropertyMute)
-    private static func readVolume(_ device: AudioDeviceID) -> Float? {
-        read(device, properties: volumeProperties, initial: Float(0)) { $0.reduce(0, +) / Float($0.count) }.map { max(0, min(1, $0)) } }
-    private static func readMuted(_ device: AudioDeviceID) -> Bool? {
-        read(device, properties: muteProperties, initial: UInt32(0)) { $0.allSatisfy { $0 != 0 } ? 1 : 0 }.map { $0 != 0 } }
+    private static func readLevels(_ device: AudioDeviceID) -> (volume: Float?, muted: Bool?, controls: CoreAudioHAL.VolumeControls) {
+        func levels(_ volumes: [Float], _ mutes: [UInt32]) -> (Float?, Bool?) {
+            (volumes.isEmpty ? nil : max(0, min(1, volumes.reduce(0, +) / Float(volumes.count))),
+             mutes.isEmpty ? nil : mutes.allSatisfy { $0 != 0 }) }
+        let (cached, generation) = CoreAudioHAL.cachedControls(device)
+        if let cached {
+            let volumes = cached.volume.compactMap { CoreAudioHAL.get(device, $0, initial: Float(0)) }
+            let mutes = cached.mute.compactMap { CoreAudioHAL.get(device, $0, initial: UInt32(0)) }
+            // A control that stopped answering means the cached layout is out of date.
+            if volumes.count == cached.volume.count, mutes.count == cached.mute.count {
+                let (volume, muted) = levels(volumes, mutes); return (volume, muted, cached) } }
+        let volumes = resolve(device, volumeProperties, initial: Float(0)), mutes = resolve(device, muteProperties, initial: UInt32(0))
+        let controls = CoreAudioHAL.VolumeControls(
+            canAdjustVolume: volumeProperties.contains { CoreAudioHAL.isSettable(device, $0) },
+            canMute: muteProperties.contains { CoreAudioHAL.isSettable(device, $0) },
+            volume: volumes.map { $0.property }, mute: mutes.map { $0.property })
+        // An unreadable volume may only mean that the device is still starting, so never remember it.
+        CoreAudioHAL.store(volumes.isEmpty ? nil : controls, for: device, generation: generation)
+        let (volume, muted) = levels(volumes.map { $0.value }, mutes.map { $0.value }); return (volume, muted, controls) }
     // Try main controls in priority order, then fall back to the two channels.
-    private static func read<T: BitwiseCopyable>(_ device: AudioDeviceID, properties: [AudioObjectPropertyAddress],
-        initial: T, combine: ([T]) -> T) -> T? {
-        for property in properties.dropLast(2) { if let value = CoreAudioHAL.get(device, property, initial: initial) { return value } }
-        let channels = properties.suffix(2).compactMap { CoreAudioHAL.get(device, $0, initial: initial) }
-        return channels.isEmpty ? nil : combine(channels) }
+    private static func resolve<T: BitwiseCopyable>(_ device: AudioDeviceID, _ properties: [AudioObjectPropertyAddress],
+        initial: T) -> [(property: AudioObjectPropertyAddress, value: T)] {
+        for property in properties.dropLast(2) {
+            if let value = CoreAudioHAL.get(device, property, initial: initial) { return [(property, value)] } }
+        return properties.suffix(2).compactMap { property in
+            CoreAudioHAL.get(device, property, initial: initial).map { (property, $0) } } }
     private static func write<T: BitwiseCopyable>(_ device: AudioDeviceID, properties: [AudioObjectPropertyAddress], value: T) -> Bool {
         func set(_ property: AudioObjectPropertyAddress) -> Bool {
             CoreAudioHAL.isSettable(device, property) && CoreAudioHAL.set(device, property, value: value) }
@@ -57,6 +76,9 @@ enum AudioOutputService {
         return updated }
     private static func channelAddresses(_ selector: AudioObjectPropertySelector) -> [AudioObjectPropertyAddress] {
         [0, 1, 2].map { CoreAudioHAL.address(selector, scope: kAudioDevicePropertyScopeOutput, element: $0) } }
+    static func isVolumeOnly(_ selectors: some Collection<AudioObjectPropertySelector>) -> Bool {
+        !selectors.isEmpty && selectors.allSatisfy { $0 == kAudioHardwareServiceDeviceProperty_VirtualMainVolume ||
+            $0 == kAudioDevicePropertyVolumeScalar || $0 == kAudioDevicePropertyMute } }
     private static let watch = WatchBox()
     /// The serial worker owns the HAL registrations and callback list.
     private final class WatchBox: @unchecked Sendable {
@@ -64,18 +86,23 @@ enum AudioOutputService {
             static func == (lhs: Self, rhs: Self) -> Bool { lhs.object == rhs.object && lhs.address.mSelector == rhs.address.mSelector &&
                     lhs.address.mScope == rhs.address.mScope && lhs.address.mElement == rhs.address.mElement } }
         let queue = DispatchQueue(label: "app.hasp.audio-listeners", qos: .userInitiated)
-        var callbacks: [(change: @MainActor @Sendable () -> Void, devicesChanged: @MainActor @Sendable () -> Void)] = []
+        var callbacks: [(change: @MainActor @Sendable () -> Void, devicesChanged: @MainActor @Sendable () -> Void,
+                         volumeChanged: (@MainActor @Sendable () -> Void)?)] = []
         private var registered: [Registration] = [], listener: AudioObjectPropertyListenerBlock?, generation = 0
         func rebind() {
             if listener == nil { let generation = generation; listener = { [weak self] count, addresses in
                     guard let self, self.generation == generation else { return }
                     let properties = UnsafeBufferPointer(start: addresses, count: Int(count))
                     let devicesChanged = properties.contains { $0.mSelector == kAudioHardwarePropertyDevices }
+                    let volumeOnly = AudioOutputService.isVolumeOnly(properties.map(\.mSelector))
+                    // Route changes can also alter a headset's streams, so only pure volume events keep the cache.
+                    if !volumeOnly { CoreAudioHAL.invalidateCache() }
                     if devicesChanged || properties.contains(where: { $0.mSelector == kAudioHardwarePropertyDefaultOutputDevice }) {
                         self.rebind() }
                     let callbacks = self.callbacks
                     DispatchQueue.main.async {
                         for callback in callbacks {
+                            if volumeOnly, let volumeChanged = callback.volumeChanged { volumeChanged(); continue }
                             if devicesChanged { callback.devicesChanged() }
                             callback.change() } } } }
             guard let listener else { return }
@@ -110,6 +137,32 @@ enum CoreAudioHAL {
         var defaultSelector: AudioObjectPropertySelector {
             self == .input ? kAudioHardwarePropertyDefaultInputDevice : kAudioHardwarePropertyDefaultOutputDevice } }
     private static let system = AudioObjectID(kAudioObjectSystemObject)
+    struct DeviceMetadata: Sendable { var transport: UInt32, hasOutput: Bool, hasInput: Bool, uid: String, name: String }
+    /// The addresses that answered: one main control, or up to two channels.
+    struct VolumeControls: Sendable { var canAdjustVolume: Bool, canMute: Bool, volume: [AudioObjectPropertyAddress], mute: [AudioObjectPropertyAddress] }
+    private struct Cache {
+        var devices: [AudioDeviceID] = [], metadata: [AudioDeviceID: DeviceMetadata] = [:], controls: [AudioDeviceID: VolumeControls] = [:]
+        var generation: UInt64 = 0, expires = ContinuousClock.now
+        mutating func clear() { metadata.removeAll(); controls.removeAll(); generation &+= 1; expires = .now + .seconds(30) }
+        /// Renames and stream changes send no device-list event, so entries also age out.
+        mutating func validate() { if ContinuousClock.now >= expires { clear() } } }
+    private static let cache = Mutex(Cache())
+    static func invalidateCache() { cache.withLock { $0.clear() } }
+    static func metadata(_ device: AudioDeviceID) -> DeviceMetadata {
+        let (cached, generation) = cache.withLock { cache in cache.validate(); return (cache.metadata[device], cache.generation) }
+        if let cached { return cached }
+        let transport = get(device, address(kAudioDevicePropertyTransportType), initial: UInt32(0))
+        let result = DeviceMetadata(transport: transport ?? 0, hasOutput: hasStreams(device, .output), hasInput: hasStreams(device, .input),
+                                    uid: uid(device), name: name(device))
+        // A device that is still starting reports partial data. Read it again next time.
+        if transport != nil, result.hasOutput || result.hasInput, !result.uid.isEmpty, !result.name.isEmpty {
+            cache.withLock { if $0.generation == generation { $0.metadata[device] = result } } }
+        return result }
+    static func cachedControls(_ device: AudioDeviceID) -> (controls: VolumeControls?, generation: UInt64) {
+        cache.withLock { cache in cache.validate(); return (cache.controls[device], cache.generation) } }
+    /// Results read before an invalidation belong to an older generation and are dropped.
+    static func store(_ controls: VolumeControls?, for device: AudioDeviceID, generation: UInt64) {
+        cache.withLock { if $0.generation == generation { $0.controls[device] = controls } } }
     static func snapshot(includeHidden: Bool) -> (outputs: [ListedOutput], inputs: [ListedInput], volume: OutputVolumeState?) {
         let scan = inventory(includeHidden: includeHidden, directions: [.input, .output])
         let volume = AudioOutputService.volumeState(for: scan.currentOutput, knownUID: scan.outputs.first(where: \.isCurrent)?.uid)
@@ -117,12 +170,12 @@ enum CoreAudioHAL {
     static func inventory(includeHidden: Bool, directions: Set<Direction>) -> (outputs: [ListedOutput], inputs: [ListedInput], currentOutput: AudioDeviceID) {
         let input = directions.contains(.input) ? current(.input) : 0; let output = directions.contains(.output) ? current(.output) : 0
         var outputs: [ListedOutput] = [], inputs: [ListedInput] = []
-        for device in devices() { let transport = get(device, address(kAudioDevicePropertyTransportType), initial: UInt32(0)) ?? 0
+        for device in devices() { let info = metadata(device), transport = info.transport
             if !includeHidden && [kAudioDeviceTransportTypeVirtual, kAudioDeviceTransportTypeAggregate].contains(transport) { continue }
             let outputAllowed = includeHidden || ![kAudioDeviceTransportTypeDisplayPort, kAudioDeviceTransportTypeHDMI].contains(transport)
-            let hasOutput = directions.contains(.output) && outputAllowed && hasStreams(device, .output)
-            let hasInput = directions.contains(.input) && hasStreams(device, .input); guard hasInput || hasOutput else { continue }
-            let uid = uid(device), name = name(device); guard !uid.isEmpty, !name.isEmpty else { continue }
+            let hasOutput = directions.contains(.output) && outputAllowed && info.hasOutput
+            let hasInput = directions.contains(.input) && info.hasInput; guard hasInput || hasOutput else { continue }
+            let uid = info.uid, name = info.name; guard !uid.isEmpty, !name.isEmpty else { continue }
             if hasOutput { outputs.append(.init(uid: uid, name: name, transport: transport, isCurrent: device == output)) }
             if hasInput { inputs.append(.init(uid: uid, name: name, transport: transport, isCurrent: device == input)) } }
         return (outputs, inputs, output) }
@@ -134,7 +187,9 @@ enum CoreAudioHAL {
         guard AudioObjectGetPropertyDataSize(system, &property, 0, nil, &size) == noErr, Int(size) >= MemoryLayout<AudioDeviceID>.stride else { return [] }
         let stride = MemoryLayout<AudioDeviceID>.stride; var ids = [AudioDeviceID](repeating: 0, count: Int(size) / stride)
         let result = ids.withUnsafeMutableBytes { AudioObjectGetPropertyData(system, &property, 0, nil, &size, $0.baseAddress!) }
-        return result == noErr ? Array(ids.prefix(Int(size) / stride)) : [] }
+        guard result == noErr else { return [] }; let listed = Array(ids.prefix(Int(size) / stride))
+        cache.withLock { if $0.devices != listed { $0.devices = listed; $0.clear() } }
+        return listed }
     private static func hasStreams(_ device: AudioDeviceID, _ direction: Direction) -> Bool {
         var property = address(kAudioDevicePropertyStreams, scope: direction.scope); var size: UInt32 = 0
         return AudioObjectGetPropertyDataSize(device, &property, 0, nil, &size) == noErr && size > 0 }
@@ -157,16 +212,30 @@ enum CoreAudioHAL {
         AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: element) }
 }
 enum AudioOutputInventory {
-    private static let addressPattern = try! NSRegularExpression(
-        pattern: #"(?i)(?<![0-9a-f])(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}(?![0-9a-f])|(?<![0-9a-f])[0-9a-f]{12}(?![0-9a-f])"#)
     static func addressKey(_ address: String) -> String { SystemBluetoothCatalog.normalize(address) }
     /// Route by the address embedded in the UID, since paired headphones may share a name.
     static func bluetoothAddress(_ output: ListedOutput) -> String? {
         guard output.transport == kAudioDeviceTransportTypeBluetooth ||
                 output.transport == kAudioDeviceTransportTypeBluetoothLE else { return nil }
-        let uid = output.uid as NSString
-        guard let match = addressPattern.firstMatch(in: output.uid, range: NSRange(location: 0, length: uid.length)) else { return nil }
-        return addressKey(uid.substring(with: match.range)) }
+        var uid = output.uid; return uid.withUTF8(firstAddress) }
+    /// Finds the first run of exactly 12 hex digits, or six 2-digit groups separated by ":" or "-". ASCII hex digits may not touch either end.
+    private static func firstAddress(_ bytes: UnsafeBufferPointer<UInt8>) -> String? {
+        func isHex(_ index: Int) -> Bool { index < bytes.count && SystemBluetoothCatalog.hexDigit(bytes[index]) != nil }
+        func isPair(_ index: Int) -> Bool { isHex(index) && isHex(index + 1) && !isHex(index + 2) }
+        var start = 0
+        while start + 12 <= bytes.count {
+            guard isHex(start) else { start += 1; continue }
+            var end = start + 1; while isHex(end) { end += 1 }
+            let grouped = end - start == 2 && start + 17 <= bytes.count && (1...5).allSatisfy { group in
+                let next = start + group * 3
+                return (bytes[next - 1] == UInt8(ascii: ":") || bytes[next - 1] == UInt8(ascii: "-")) && isPair(next) }
+            if grouped || end - start == 12 {
+                return String(unsafeUninitializedCapacity: 12) { key in
+                    var count = 0, index = start
+                    while count < 12 { if let digit = SystemBluetoothCatalog.hexDigit(bytes[index]) { key[count] = digit; count += 1 }; index += 1 }
+                    return count } }
+            start = end }
+        return nil }
     static func endpoint(for address: String, in outputs: [ListedOutput]) -> ListedOutput? { let key = addressKey(address)
         let matches = outputs.filter { bluetoothAddress($0) == key }; return matches.first(where: \.isCurrent) ?? matches.first }
     static func items(_ snapshot: HardwareSnapshot) -> [OutputItem] { var result: [OutputItem] = []; var usedAddresses = Set<String>()

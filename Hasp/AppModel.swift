@@ -104,11 +104,15 @@ struct DeviceItem: Identifiable, Equatable {
         var pendingOwners = Set<String>(), retryWaveOwners = Set<String>(), retries = 0, observing = false
         var scanning = false, scannedAt = Date.distantPast, transitioning = false
         var items: [String: MenuBarIcon] = [:], revision = 0, foldRevision = 0, layoutRevision = 0
+        // Work that arrived while a layout, handoff or scan was running. Completions resume it, so nothing polls.
+        var refreshPending = false, reconcileBlocked = false, scanRevision = 0
+        // Non-nil while a launch restore waits for the startup scan.
+        var launchRestoreDeadline: Task<Void, Never>?, launchRestoreSawEvent = false
         var session: MenuBarInteraction? }
     @ObservationIgnored private var fold = MenuBarWork()
     private struct HardwareWork {
         var task: Task<Void, Never>?, dirty = false, wantsBattery = false, revision = 0, bluetoothStarted = false
-        var bluetoothStarting = false, pairedNames: [(address: String, name: String)] = []
+        var bluetoothStarting = false, pairedNames: [(address: String, name: String, folded: String)] = []
         var batteries: [String: String] = [:] }
     @ObservationIgnored private var hardware = HardwareWork()
     private struct AudioWork {
@@ -116,12 +120,18 @@ struct DeviceItem: Identifiable, Equatable {
         var revision = 0, headphoneTask: Task<Void, Never>?, deviceRevision = 0; var endpointWait: Task<Void, any Error>?
         var connections: [String: (id: UUID, connected: Bool, task: Task<Bool, Never>)] = [:]
         var volume: VolumeCommand?, volumeRevision = 0, inputRevision = 0, inputPending = false
+        var volumeTask: Task<Void, Never>?, volumeDirty = false
         var lockStart: ContinuousClock.Instant?, lockAttempts = 0, lockFailures = 0; var lockCooldown: Task<Void, Never>? }
     @ObservationIgnored private var audio = AudioWork()
     let store: SettingsStore; let bluetooth = BluetoothService(), ble = BLEBatteryMonitor()
     private let locationFetcher: any SolarLocationFetching, loginItem: any LoginItemManaging
     @ObservationIgnored private var solarLocationPending = false
     @ObservationIgnored private var scheduleTimer: Timer?
+    @ObservationIgnored private var scheduleRetries = 0
+    private struct Memo<Value> { var revision: UInt64, value: Value }
+    @ObservationIgnored private var orderedIcons: Memo<[MenuBarIcon]>?
+    @ObservationIgnored private var filteredIcons: Memo<[MenuBarIcon]>?
+    @ObservationIgnored private var pinnedEntries: Memo<[PinnedMenuBarEntry]>?
     @ObservationIgnored private var batteryRefreshTimer: Timer?
     @ObservationIgnored private var panelVisible = false
     private let services: SwitchServices, menuServices: MenuBarServices
@@ -170,7 +180,8 @@ struct DeviceItem: Identifiable, Equatable {
     func selectAppearance(_ choice: AppearanceChoice) {
         if choice == .automatic { selectSchedule(store.automaticSchedule); return }
         let previous = scheduleMode; if previous != .off { store.automaticSchedule = previous }
-        (scheduleMode, store.scheduleMode) = (.off, .off); requestAppearance(choice == .dark, rollback: previous) }
+        (scheduleMode, store.scheduleMode) = (.off, .off); armScheduleTimer()
+        requestAppearance(choice == .dark, rollback: previous) }
     var appearanceSubtitle: String { if appearanceState.requested != nil { return "正在切换" }
         if let permissionMessage { return permissionMessage }; switch scheduleMode {
         case .off: return isDark ? "深色" : "浅色"
@@ -195,20 +206,24 @@ struct DeviceItem: Identifiable, Equatable {
         default: bluetoothGate = .pending }
         if launchAtLogin { applyLaunchAtLogin(true) }; hotKeys.apply(settingsState.hotKeys)
         bluetooth.onDevicesChanged = { [weak self] in Task { @MainActor [weak self] in
-                guard let self, self.hardware.bluetoothStarted else { return }
+                guard let self else { return }; services.invalidateBluetoothCache()
+                guard hardware.bluetoothStarted else { return }
                 requestHardwareRefresh(includeBattery: panelVisible) } }
         if CBCentralManager.authorization == .allowedAlways { bluetooth.start()
             hardware.bluetoothStarted = true }
-        applyScheduleIfNeeded(); armScheduleTimer()
+        refreshSchedule()
         requestHardwareRefresh(includeBattery: false); ble.onUpdate = { [weak self] in Task { @MainActor in
                 self?.applyKnownBatteries() } }
         AudioOutputService.startWatching(onDevicesChanged: { [weak self] in self?.audio.deviceRevision += 1
             self?.audio.endpointWait?.cancel()
-        }) { [weak self] in self?.requestHardwareRefresh(includeBattery: false) }
+        }, { [weak self] in self?.requestHardwareRefresh(includeBattery: false)
+        }, onVolumeChanged: { [weak self] in self?.requestVolumeRefresh() })
         observe(DistributedNotificationCenter.default(), Notification.Name("AppleInterfaceThemeChangedNotification")) {
             $0.isDark = AppearanceService.isDark() }
         let workspace = NSWorkspace.shared.notificationCenter
-        observe(workspace, NSWorkspace.didWakeNotification) { $0.applyScheduleIfNeeded()
+        observe(NotificationCenter.default, .NSSystemClockDidChange, .NSSystemTimeZoneDidChange) {
+            NSTimeZone.resetSystemTimeZone(); $0.refreshSchedule() }
+        observe(workspace, NSWorkspace.didWakeNotification) { $0.refreshSchedule()
             $0.keepAwake.refreshRemaining()
             $0.scheduleMenuBarReconcile(newLifecycleEvent: true) }
         observe(workspace, NSWorkspace.sessionDidBecomeActiveNotification) { $0.handleSessionUnlocked() }
@@ -224,25 +239,35 @@ struct DeviceItem: Identifiable, Equatable {
                 NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification,
                 NSWorkspace.didActivateApplicationNotification, NSWorkspace.activeSpaceDidChangeNotification) {
             $0.scheduleMenuBarReconcile(newLifecycleEvent: true) } }
-    private func scheduleMenuBarReconcile(newLifecycleEvent: Bool = false) {
-        guard menuBarFolded, !menuState.recoveryPending else { return }
+    /// Returns whether a reconcile scan is now scheduled.
+    @discardableResult
+    private func scheduleMenuBarReconcile(newLifecycleEvent: Bool = false) -> Bool {
+        if fold.launchRestoreDeadline != nil { fold.launchRestoreSawEvent = fold.launchRestoreSawEvent || newLifecycleEvent
+            return false }
+        guard menuBarFolded, !menuState.recoveryPending else { return false }
         if newLifecycleEvent { (fold.retries, fold.retryWaveOwners) = (0, fold.pendingOwners) }
-        guard fold.retries < 3 else { return }; fold.reconcilePending = true
-        guard fold.reconcileTask == nil else { return }; fold.reconcileTask = Task { [weak self] in
+        guard fold.retries < 3 else { return false }; fold.reconcilePending = true
+        guard fold.reconcileTask == nil else { return true }; fold.reconcileTask = Task { [weak self] in
             while let self, self.fold.reconcilePending, self.menuBarFolded, self.fold.retries < 3 {
                 self.fold.reconcilePending = false; let delay = self.fold.retries == 0 ? 150 : 500
                 try? await Task.sleep(for: .milliseconds(delay)); guard !Task.isCancelled, self.menuBarFolded else { break }
+                // Keep the retry for resumeDeferredMenuBarWork instead of spending it on a scan that cannot start.
+                guard self.canScanMenuBar else { self.fold.reconcileBlocked = true; break }
                 self.fold.retries += 1; await self.reconcileMenuBarFold() }
             guard !Task.isCancelled else { return }; self?.fold.reconcilePending = false
-            self?.fold.reconcileTask = nil } }
+            self?.fold.reconcileTask = nil }
+        return true }
     private func cancelMenuBarReconcile() { fold.reconcileTask?.cancel()
         (fold.reconcilePending, fold.pendingOwners, fold.retryWaveOwners, fold.retries) = (false, [], [], 0)
-        fold.reconcileTask = nil }
-    private func reconcileMenuBarFold() async { guard menuBarFolded, canScanMenuBar else { return }
-        let revision = fold.revision; fold.scanning = true
+        (fold.reconcileTask, fold.reconcileBlocked) = (nil, false) }
+    private func reconcileMenuBarFold() async { let revision = beginMenuBarScan(); fold.reconcileBlocked = false
         let icons = await menuServices.snapshot(); applyMenuBarSnapshot(icons, revision: revision, retryPending: true) }
+    /// Called whenever a layout, transition or scan ends. A reconcile scan also satisfies a pending refresh.
+    private func resumeDeferredMenuBarWork() { guard canScanMenuBar else { return }
+        if fold.reconcileBlocked { fold.reconcileBlocked = false; if scheduleMenuBarReconcile() { return } }
+        if fold.refreshPending { refreshMenuBarItems() } }
     func panelDidShow() { if menuBarOpening || menuBarRevealed { setMenuBarFolded(menuBarFolded) }
-        keepAwake.refreshRemaining(); preparePanelPresentation()
+        keepAwake.refreshRemaining(); preparePanelPresentation(); services.invalidateBluetoothCache()
         refreshMenuBarItems(force: false); requestHardwareRefresh(includeBattery: true)
         if CBCentralManager.authorization == .allowedAlways { ble.refresh(force: true) }
         beginBluetoothIfNeeded(); armBatteryRefreshTimer() }
@@ -278,16 +303,25 @@ struct DeviceItem: Identifiable, Equatable {
                 if CBCentralManager.authorization == .allowedAlways { self.ble.refresh(force: true) } } } }
     struct PinnedMenuBarEntry: Identifiable, Equatable { var id: String { key }
         var key: String, name: String, icon: MenuBarIcon? }
+    // Read every tracked input before consulting a cache, so a cached result still registers its observers.
     var orderedFoldedMenuBarIcons: [MenuBarIcon] {
-        MenuBarSearch.ordered(menuBarIcons, pinnedKeys: menuState.pinnedKeys, recentKeys: menuState.recentKeys) }
+        let icons = menuBarIcons, pinned = menuState.pinnedKeys, recent = menuState.recentKeys, revision = menuState.projectionRevision
+        if let orderedIcons, orderedIcons.revision == revision { return orderedIcons.value }
+        let value = MenuBarSearch.ordered(icons, pinnedKeys: pinned, recentKeys: recent)
+        orderedIcons = Memo(revision: revision, value: value); return value }
     var filteredFoldedMenuBarIcons: [MenuBarIcon] {
-        MenuBarSearch.filter(orderedFoldedMenuBarIcons, query: menuState.searchQuery) }
+        let ordered = orderedFoldedMenuBarIcons, query = menuState.searchQuery, revision = menuState.searchRevision
+        if let filteredIcons, filteredIcons.revision == revision { return filteredIcons.value }
+        let value = MenuBarSearch.filter(ordered, query: query)
+        filteredIcons = Memo(revision: revision, value: value); return value }
     var pinnedMenuBarIcons: [MenuBarIcon] { menuBarIcons.filter { isMenuBarIconPinned($0) } }
     var pinnedMenuBarEntries: [PinnedMenuBarEntry] {
-        let byKey = Dictionary(menuBarIcons.map { (MenuBarPinKey.stableKey(for: $0), $0) }, uniquingKeysWith: { first, _ in first })
-        return menuState.pinnedKeys.sorted().map { key in let icon = byKey[key]
-            let name = icon?.name ?? menuState.pinnedLabels[key] ?? Self.fallbackLabel(forPinKey: key)
-            return PinnedMenuBarEntry(key: key, name: name, icon: icon) } }
+        let icons = menuBarIcons, keys = menuState.pinnedKeys, labels = menuState.pinnedLabels, revision = menuState.projectionRevision
+        if let pinnedEntries, pinnedEntries.revision == revision { return pinnedEntries.value }
+        let byKey = Dictionary(icons.map { (MenuBarPinKey.stableKey(for: $0), $0) }, uniquingKeysWith: { first, _ in first })
+        let value = keys.sorted().map { key in let icon = byKey[key]
+            return PinnedMenuBarEntry(key: key, name: icon?.name ?? labels[key] ?? Self.fallbackLabel(forPinKey: key), icon: icon) }
+        pinnedEntries = Memo(revision: revision, value: value); return value }
     var selectedSearchMenuBarIcon: MenuBarIcon? { let matches = filteredFoldedMenuBarIcons
         guard !matches.isEmpty else { return nil }; return matches[max(0, min(menuState.searchSelection, matches.count - 1))] }
     func isMenuBarIconPinned(_ icon: MenuBarIcon) -> Bool { menuState.pinnedKeys.contains(MenuBarPinKey.stableKey(for: icon)) }
@@ -323,11 +357,27 @@ struct DeviceItem: Identifiable, Equatable {
         let clamped = max(0, min(count - 1, menuState.searchSelection))
         menuState.searchSelection = (clamped + delta + count) % count }
     func setRememberMenuBarFold(_ on: Bool) { (settingsState.rememberMenuBarFold, store.rememberMenuBarFold) = (on, on) }
-    func restoreSavedFoldOnLaunch() { guard store.rememberMenuBarFold, store.savedMenuBarFolded,
-              !menuState.recoveryPending, !menuBarFolded, menuServices.isTrusted() else { return }
+    /// Longest time a launch restore may wait for the startup scan before folding without it.
+    @ObservationIgnored var launchRestoreWait: Duration = .seconds(2)
+    private var canRestoreSavedFold: Bool { store.rememberMenuBarFold && store.savedMenuBarFolded
+        && !menuState.recoveryPending && !menuBarFolded && menuServices.isTrusted() }
+    /// Folding now would discard the startup scan, take another inside the native worker and a third afterwards.
+    /// Wait for the current scan and fold with its icons instead.
+    func restoreSavedFoldOnLaunch() { guard canRestoreSavedFold, fold.launchRestoreDeadline == nil else { return }
+        guard menuServices.waitsForLayout, applyMenuBarLayout != nil, menuBarIcons.isEmpty,
+              fold.scanning, fold.scanRevision == fold.revision, !isSessionLocked() else { return restoreSavedFold() }
+        fold.launchRestoreDeadline = Task { [weak self, launchRestoreWait] in
+            try? await Task.sleep(for: launchRestoreWait); guard !Task.isCancelled else { return }
+            self?.finishLaunchRestore() } }
+    private func restoreSavedFold() { guard canRestoreSavedFold else { return }
         fold.deferred = isSessionLocked(); if !fold.deferred { setMenuBarFolded(true) } }
+    private func finishLaunchRestore() { let sawEvent = fold.launchRestoreSawEvent
+        cancelLaunchRestore(); restoreSavedFold()
+        if sawEvent { scheduleMenuBarReconcile(newLifecycleEvent: true) } }
+    private func cancelLaunchRestore() { fold.launchRestoreDeadline?.cancel()
+        (fold.launchRestoreDeadline, fold.launchRestoreSawEvent) = (nil, false) }
     func handleSessionUnlocked() { guard fold.deferred, !isSessionLocked() else { return }
-        fold.deferred = false; restoreSavedFoldOnLaunch() }
+        fold.deferred = false; restoreSavedFold() }
     private static func fallbackLabel(forPinKey key: String) -> String { if let module = MenuBarPinKey.systemModule(from: key) {
             switch module {
             case "WiFi": return "Wi-Fi"
@@ -354,22 +404,23 @@ struct DeviceItem: Identifiable, Equatable {
         let transition = { [weak self] in guard let self, revision == fold.foldRevision else { return }
             transitionFold(on) { [weak self] in guard let self else { return }
                 if menuServices.refreshesAfterTransition || menuBarIcons.isEmpty { refreshMenuBarItems() } } }
-        let waits = menuServices.waitsForLayout
+        // A layout that completes immediately must not release deferred scans before this transition has run.
+        let waits = menuServices.waitsForLayout; if !waits { fold.transitioning = true }
         requestMenuBarLayout(on, persistIntent: true) { if waits && $0 { transition() } }; if !waits { transition() } }
     private func transitionFold(_ folded: Bool, completed: @escaping () -> Void) { let revision = fold.foldRevision
         fold.transitioning = true
         runMenuBarTransition(folded) { [weak self] in guard let self, revision == fold.foldRevision else { return }
-            fold.transitioning = false; completed() } }
+            fold.transitioning = false; completed(); resumeDeferredMenuBarWork() } }
     private func requestMenuBarLayout(_ on: Bool, persistIntent: Bool = false, completed: @escaping (Bool) -> Void = { _ in }) {
         guard let applyMenuBarLayout else { setMenuBarSpacer?(on)
-            if persistIntent { store.savedMenuBarFolded = on }; completed(true)
+            if persistIntent { store.savedMenuBarFolded = on }; completed(true); resumeDeferredMenuBarWork()
             return }
         let revision = fold.foldRevision; fold.layoutRevision += 1
         let layoutRevision = fold.layoutRevision; menuState.layoutPending = true
         applyMenuBarLayout(on) { [weak self] error in
             guard let self, revision == self.fold.foldRevision, layoutRevision == self.fold.layoutRevision else { return }
             menuState.layoutPending = false; guard let error else { menuState.recoveryPending = false
-                if persistIntent { store.savedMenuBarFolded = on }; completed(true)
+                if persistIntent { store.savedMenuBarFolded = on }; completed(true); resumeDeferredMenuBarWork()
                 return }
             self.fold.revision += 1; self.fold.foldRevision += 1
             self.fold.session?.cancel(); (self.fold.session, self.menuBarFolded) = (nil, error.stillFolded)
@@ -379,20 +430,30 @@ struct DeviceItem: Identifiable, Equatable {
             self.menuBarMessage = error.message
             self.transitionFold(error.stillFolded) { [weak self] in self?.refreshMenuBarItems() }; completed(false) } }
     var menuBarScanPending: Bool { fold.scanning }
-    private var canScanMenuBar: Bool {
-        !fold.transitioning && !menuState.layoutPending && !menuBarOpening && !menuBarRevealed && !fold.scanning }
+    private var menuBarLayoutBusy: Bool { fold.transitioning || menuState.layoutPending || menuBarOpening || menuBarRevealed }
+    private var canScanMenuBar: Bool { !menuBarLayoutBusy && !fold.scanning }
+    private func beginMenuBarScan() -> Int {
+        (fold.scanning, fold.refreshPending, fold.scanRevision) = (true, false, fold.revision); return fold.revision }
     func refreshMenuBarItems(force: Bool = true) {
-        guard canScanMenuBar, force || Date().timeIntervalSince(fold.scannedAt) >= 2 else { return }; fold.scanning = true
-        if menuBarIcons.isEmpty && !menuState.refreshing { menuState.refreshing = true }; let revision = fold.revision
+        guard canScanMenuBar else { if force && menuBarLayoutBusy { fold.refreshPending = true }; return }
+        guard force || Date().timeIntervalSince(fold.scannedAt) >= 2 else { return }; let revision = beginMenuBarScan()
+        if menuBarIcons.isEmpty && !menuState.refreshing { menuState.refreshing = true }
         Task { [weak self, menuServices] in let icons = await menuServices.snapshot()
             self?.applyMenuBarSnapshot(icons, revision: revision) } }
     private func applyMenuBarSnapshot(_ icons: [MenuBarIcon], revision: Int, retryPending: Bool = false) { fold.scanning = false
+        defer { resumeDeferredMenuBarWork() }
         if menuState.refreshing { menuState.refreshing = false }
-        guard revision == fold.revision else { refreshMenuBarItems(); return }
+        guard revision == fold.revision else {
+            // A handoff discarded this retry's result, so return its attempt. A cancelled retry belongs to an older fold.
+            if retryPending, !Task.isCancelled, menuBarFolded {
+                (fold.reconcileBlocked, fold.retries) = (true, max(0, fold.retries - 1)) }
+            refreshMenuBarItems(); return }
         var seen = Set<String>(); let icons = icons.filter { seen.insert($0.id).inserted }
         fold.scannedAt = Date(); let previousIDs = Set(menuBarIcons.map(\.id))
         fold.items = Dictionary(uniqueKeysWithValues: icons.map { ($0.id, $0) }); menuBarIcons = icons
         let needsAccess = menuBarFolded && !menuServices.isTrusted(); menuBarNeedsAccess = needsAccess
+        // An empty list also folds now: the native worker then takes its own inventory.
+        if fold.launchRestoreDeadline != nil { finishLaunchRestore(); return }
         guard menuServices.waitsForLayout, menuBarFolded, !needsAccess else { return }; let appeared = icons.filter { icon in
             guard !icon.id.hasPrefix("system."), !isMenuBarIconPinned(icon) else { return false }
             if !previousIDs.contains(icon.id) { return true }
@@ -401,10 +462,12 @@ struct DeviceItem: Identifiable, Equatable {
     private func extendMenuBarFold(_ icons: [MenuBarIcon]) { let revision = fold.foldRevision
         let done: @MainActor @Sendable (Bool, Set<String>) -> Void = { [weak self] ok, pending in
             guard let self, revision == self.fold.foldRevision, self.menuBarFolded else { return }
+            var retryScheduled = false
             if ok { if !pending.isSubset(of: fold.retryWaveOwners) { fold.retryWaveOwners.formUnion(pending)
                     fold.retries = 0 }
-                fold.pendingOwners = pending; if !pending.isEmpty { scheduleMenuBarReconcile() } }
-            self.refreshMenuBarItems(force: true) }
+                fold.pendingOwners = pending; if !pending.isEmpty { retryScheduled = scheduleMenuBarReconcile() } }
+            // The scheduled retry takes its own scan.
+            if !retryScheduled { self.refreshMenuBarItems(force: true) } }
         if let extendWithPinned = menuServices.extendWithPinned { extendWithPinned(icons, menuState.pinnedKeys, done)
         } else { menuServices.extend(icons, done) } }
     func openMenuBarItem(_ icon: MenuBarIcon) {
@@ -459,31 +522,34 @@ struct DeviceItem: Identifiable, Equatable {
         afterPanelDismissal { NSWorkspace.shared.openApplication(at: url, configuration: configuration) } }
     private func resetFoldPresentation() { fold.revision += 1
         fold.foldRevision += 1; fold.session?.cancel()
-        fold.session = nil; cancelMenuBarReconcile()
+        fold.session = nil; cancelMenuBarReconcile(); cancelLaunchRestore()
         (menuBarRevealed, menuBarOpening, menuBarMessage, menuBarMessageOpensPermissions) = (false, false, nil, false) }
-    func restoreMenuBarFold() { resetFoldPresentation()
+    func restoreMenuBarFold() { resetFoldPresentation(); fold.refreshPending = false
         (fold.transitioning, menuBarFolded, menuBarNeedsAccess, menuBarIcons) = (false, false, false, [])
         requestMenuBarLayout(false); MenuBarPrefs.show() }
     func setAppearanceSwitch(_ on: Bool) { SwitchTrace.intent("appearance")
         let previous = scheduleMode
-        if !on { scheduleMode = .off; store.scheduleMode = .off }
+        if !on { scheduleMode = .off; store.scheduleMode = .off; armScheduleTimer() }
         requestAppearance(on, rollback: on ? nil : previous); SwitchTrace.applied("appearance-intent") }
     private func requestAppearance(_ dark: Bool, rollback: ScheduleMode?) {
         (appearanceState.requested, permissionMessage) = (dark, nil)
         appearanceCommands.submit(.init(dark: dark, fromUser: true, rollback: rollback)) }
     private func appearanceCompleted(_ intent: AppearanceIntent, ok: Bool) { appearanceState.requested = nil
-        if ok { (isDark, permissionMessage) = (intent.dark, nil) } else {
-            if let previous = intent.rollback, scheduleMode == .off { (scheduleMode, store.scheduleMode) = (previous, previous) }
+        if ok { (isDark, permissionMessage, scheduleRetries) = (intent.dark, nil, 0) } else {
+            if let previous = intent.rollback, scheduleMode == .off { (scheduleMode, store.scheduleMode) = (previous, previous)
+                armScheduleTimer() }
+            // The next transition can be half a day away, so give a failed automatic switch a few more chances.
+            if !intent.fromUser, scheduleRetries < 5 { scheduleRetries += 1; armScheduleTimer(retry: true) }
             permissionMessage = AppearanceService.permissionSubtitle }
         SwitchTrace.applied("appearance-result") }
     func selectSchedule(_ mode: ScheduleMode) {
         (scheduleMode, store.scheduleMode, store.automaticSchedule, permissionMessage) = (mode, mode, mode, nil)
-        if mode == .solar { prepareSolarCoordinate() }; applyScheduleIfNeeded()
+        if mode == .solar { prepareSolarCoordinate() }; refreshSchedule()
         scheduleMenuVisible = false }
     func setCustomStart(_ minutes: Int) { (customStart, store.customStart) = (minutes, minutes)
-        if scheduleMode == .custom { applyScheduleIfNeeded() } }
+        if scheduleMode == .custom { refreshSchedule() } }
     func setCustomEnd(_ minutes: Int) { (customEnd, store.customEnd) = (minutes, minutes)
-        if scheduleMode == .custom { applyScheduleIfNeeded() } }
+        if scheduleMode == .custom { refreshSchedule() } }
     func setLaunchAtLogin(_ on: Bool) { applyLaunchAtLogin(on) }
 
     func selectOutput(_ item: OutputItem, on: Bool) {
@@ -659,7 +725,7 @@ struct DeviceItem: Identifiable, Equatable {
                 guard let self else { return }; solarLocationPending = false
                 let place = location.map { ($0.coordinate.latitude, $0.coordinate.longitude) } ?? TimeZoneEstimate.coordinate()
                 (store.latitude, store.longitude, store.locationIsEstimate) = (place.0, place.1, location == nil)
-                applyScheduleIfNeeded() } } }
+                refreshSchedule() } } }
     private func coordinate() -> (Double, Double) {
         if let latitude = store.latitude, let longitude = store.longitude { return (latitude, longitude) }
         return TimeZoneEstimate.coordinate() }
@@ -670,12 +736,42 @@ struct DeviceItem: Identifiable, Equatable {
         guard appearanceState.requested != shouldBeDark, appearanceState.requested != nil || shouldBeDark != isDark else { return }
         appearanceState.requested = shouldBeDark
         appearanceCommands.submit(AppearanceIntent(dark: shouldBeDark, fromUser: false)) }
-    private func armScheduleTimer() { scheduleTimer?.invalidate()
-        let delay = 60 - (Int(Date().timeIntervalSince1970) % 60)
-        scheduleTimer = Timer.scheduledTimer(withTimeInterval: TimeInterval(max(delay, 1)), repeats: false) { [weak self] _ in
-            Task { @MainActor in self?.applyScheduleIfNeeded()
-                self?.scheduleTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
-                    Task { @MainActor in self?.applyScheduleIfNeeded() } } } } }
+    private func refreshSchedule() { scheduleRetries = 0; applyScheduleIfNeeded(); armScheduleTimer() }
+    var scheduleWakeDate: Date? { scheduleTimer?.fireDate }
+    /// One wakeup per transition, and none while the schedule is off.
+    private func armScheduleTimer(retry: Bool = false) { scheduleTimer?.invalidate(); scheduleTimer = nil
+        guard scheduleMode != .off else { return }
+        let now = Date(), place = coordinate()
+        guard let next = retry ? now.addingTimeInterval(60) : Self.nextScheduleTransition(after: now, mode: scheduleMode,
+            customStart: customStart, customEnd: customEnd, latitude: place.0, longitude: place.1, timeZone: .current) else { return }
+        let fire = min(max(next, now.addingTimeInterval(1)), now.addingTimeInterval(12 * 3600))
+        let timer = Timer(fire: fire, interval: 0, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in guard let self else { return }
+                if !retry { scheduleRetries = 0 }; applyScheduleIfNeeded(); armScheduleTimer() } }
+        timer.tolerance = 1; RunLoop.main.add(timer, forMode: .common); scheduleTimer = timer }
+    /// The next moment `Solar.isDark` can change, or nil when it never does.
+    nonisolated static func nextScheduleTransition(after now: Date, mode: ScheduleMode, customStart: Int, customEnd: Int,
+                                                   latitude: Double, longitude: Double, timeZone: TimeZone) -> Date? {
+        var calendar = Calendar(identifier: .gregorian); calendar.timeZone = timeZone
+        func next(_ minutes: Int...) -> Date? {
+            minutes.compactMap { minute in
+                calendar.nextDate(after: now, matching: DateComponents(hour: minute / 60, minute: minute % 60, second: 0),
+                                  matchingPolicy: .nextTime) }.min() }
+        func minuteOfDay(_ minute: Int) -> Int { (minute % 1440 + 1440) % 1440 }
+        switch mode {
+        case .off: return nil
+        case .fixed: return next(6 * 60, 18 * 60)
+        case .custom:
+            let start = minuteOfDay(customStart), end = minuteOfDay(customEnd)
+            return start == end ? nil : next(start, end)
+        case .solar:
+            func upcoming(on day: Date) -> Date? {
+                Solar.sunriseSunset(on: day, latitude: latitude, longitude: longitude, timeZone: timeZone)
+                    .flatMap { [$0.sunrise, $0.sunset].filter { $0 > now }.min() } }
+            guard let tomorrow = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: now)) else { return nil }
+            // Without a sunrise or sunset, the answer can only change with the calendar day.
+            let polar = Solar.sunriseSunset(on: now, latitude: latitude, longitude: longitude, timeZone: timeZone) == nil
+            return (polar ? nil : upcoming(on: now) ?? upcoming(on: tomorrow)) ?? tomorrow.addingTimeInterval(1) } }
 
     func requestHardwareRefresh(includeBattery: Bool) {
         (hardware.dirty, hardware.wantsBattery) = (true, hardware.wantsBattery || includeBattery)
@@ -697,12 +793,27 @@ struct DeviceItem: Identifiable, Equatable {
                     applyHardwareSnapshot(snapshot, acceptVolume: volumeReadRevision == audio.volumeRevision,
                                                acceptInputs: inputReadRevision == audio.inputRevision)
                 } else { (hardware.dirty, hardware.wantsBattery) = (true, hardware.wantsBattery || battery) }
-                if hardware.dirty { try? await Task.sleep(for: .milliseconds(5)) } }
+                if hardware.dirty { await Task.yield() } }
             self.hardware.task = nil } }
     func finishHardwareRefresh() async { await hardware.task?.value }
+    /// Volume keys and other apps' sliders send bursts of events. Read only the level, not the device lists.
+    func requestVolumeRefresh() {
+        guard let readVolume = services.readVolume else { return requestHardwareRefresh(includeBattery: false) }
+        // A pending command owns the level, and its completion runs a full refresh.
+        guard audio.volume == nil else { return }
+        // A full snapshot already in progress may hold the level from before this event.
+        audio.volumeRevision += 1; audio.volumeDirty = true
+        guard audio.volumeTask == nil else { return }
+        audio.volumeTask = Task { [weak self] in
+            while let self, self.audio.volumeDirty { self.audio.volumeDirty = false
+                let volumeReadRevision = self.audio.volumeRevision, volume = await readVolume()
+                guard self.audio.volume == nil, volumeReadRevision == self.audio.volumeRevision else { continue }
+                if self.audioState.volume != volume { self.audioState.volume = volume } }
+            self?.audio.volumeTask = nil } }
+    func finishVolumeRefresh() async { await audio.volumeTask?.value }
     private func applyHardwareSnapshot(_ snapshot: HardwareSnapshot, acceptVolume: Bool, acceptInputs: Bool) {
         let start = DispatchTime.now().uptimeNanoseconds; defer { SwitchTrace.duration("hardware-apply", since: start) }
-        hardware.pairedNames = snapshot.devices.map { ($0.address, $0.name) }; hardware.batteries = snapshot.batteries
+        hardware.pairedNames = snapshot.devices.map { ($0.address, $0.name, Self.foldName($0.name)) }; hardware.batteries = snapshot.batteries
         let inventory = AudioOutputInventory.items(snapshot); if audioState.recentHeadphoneID == nil,
            let active = inventory.first(where: { $0.isCurrent && $0.bluetoothAddress != nil }) {
             (audioState.recentHeadphoneID, store.recentHeadphoneID) = (active.id, active.id) }
@@ -735,7 +846,8 @@ struct DeviceItem: Identifiable, Equatable {
             return next
         }.sorted(by: sortOutputs)
         outputs = StableRows.ordered(nextOutputs, previous: outputs, preserve: panelVisible)
-        if acceptVolume, audioState.volume != snapshot.volume { audioState.volume = snapshot.volume }
+        if acceptVolume { audio.volumeRevision += 1 // Supersedes any older volume-only read.
+            if audioState.volume != snapshot.volume { audioState.volume = snapshot.volume } }
         if acceptInputs { let lockedUID = audioState.lockedInputUID
             let wasPresent = audioState.audioInputs.contains { $0.uid == lockedUID }
             let lockedDevice = snapshot.inputs.first { $0.uid == lockedUID }
@@ -757,15 +869,16 @@ struct DeviceItem: Identifiable, Equatable {
         return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending }
     private func batteryLabel(name: String, address: String?) -> String? { if let address {
             if let label = hardware.batteries[address] { return label }
-            guard hardware.pairedNames.lazy.filter({ self.namesMatch($0.name, name) }).prefix(2).count == 1 else { return nil }
+            let folded = Self.foldName(name)
+            guard hardware.pairedNames.lazy.filter({ Self.namesMatch($0.folded, folded) }).prefix(2).count == 1 else { return nil }
             return ble.level(named: name) }
-        let match = hardware.pairedNames.first { namesMatch($0.name, name) }
+        let folded = Self.foldName(name), match = hardware.pairedNames.first { Self.namesMatch($0.folded, folded) }
         return match.flatMap { hardware.batteries[$0.address] } ?? ble.level(named: name)
             ?? match.flatMap { ble.level(named: $0.name) } }
-    private func namesMatch(_ lhs: String, _ rhs: String) -> Bool {
-        let options: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
-        let left = lhs.folding(options: options, locale: .current), right = rhs.folding(options: options, locale: .current)
-        return left == right || left.contains(right) || right.contains(left) }
+    private static func foldName(_ name: String) -> String {
+        name.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current) }
+    private static func namesMatch(_ left: String, _ right: String) -> Bool {
+        left == right || left.contains(right) || right.contains(left) }
     private func sortDevices(_ lhs: DeviceItem, _ rhs: DeviceItem) -> Bool {
         if lhs.connected != rhs.connected { return lhs.connected && !rhs.connected }
         return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending }

@@ -18,6 +18,9 @@ private final class HaspGlassPanel: NSPanel {
     private var panelTransition = 0
     private var panelOpening = false, panelClosing = false
     private let panelDismissMonitor = PanelDismissMonitor(); private let model: AppModel
+    private static let isOpenPanelLaunch = CommandLine.arguments.contains("--open-panel")
+    private static let isDiagnoseMenuLayout = CommandLine.arguments.contains("--diagnose-menu-layout")
+    private var presentationObservation: StateObservation? // Armed only while the panel is on screen.
     private var stateObservations: [StateObservation] = []; private var screenObserver: (any NSObjectProtocol)?
     private var preparationQueued = false; private var layoutTask: Task<Void, Never>?; private var layoutGeneration = 0
     init(model: AppModel) { self.model = model
@@ -55,14 +58,12 @@ private final class HaspGlassPanel: NSPanel {
                 updateAppearance(dark: self.model.isDark) }),
             StateObservation(read: { [weak model] in _ = model?.keepAwakeState.active }, didChange: { [weak self] in
                 guard let self else { return }
-                updateStatusItemImage(keepAwakeActive: self.model.keepAwakeState.active) }),
-            StateObservation(read: { [weak model] in model?.trackPanelPresentation() }, didChange: { [weak self] in self?.preparePanelSoon() })]
+                updateStatusItemImage(keepAwakeActive: self.model.keepAwakeState.active) })]
         screenObserver = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
             object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated {
                     guard Self.compatibility == .legacy26, let self, self.model.menuBarFolded, !self.model.menuBarRevealed else { return }
-                    self.model.setMenuBarFolded(true) } }
-        preparePanelSoon() }
-    isolated deinit { stateObservations.forEach { $0.stop() }
+                    self.model.setMenuBarFolded(true) } } }
+    isolated deinit { stateObservations.forEach { $0.stop() }; presentationObservation?.stop()
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) } }
     func setSpacer(_ collapsed: Bool, completion: @escaping @MainActor @Sendable (MenuBarLayoutFailure?) -> Void) {
         layoutGeneration += 1; let generation = layoutGeneration; layoutTask?.cancel()
@@ -84,7 +85,7 @@ private final class HaspGlassPanel: NSPanel {
                 guard !Task.isCancelled, generation == self.layoutGeneration else { return }
                 if let frames, self.foldIsEffective(frames: frames) { confirmed = true; break } }
             if !confirmed { self.expandLayout(showBoundary: Self.modern) }
-            if CommandLine.arguments.contains("--diagnose-menu-layout") { self.reportLayout() }
+            if Self.isDiagnoseMenuLayout { self.reportLayout() }
             completion(confirmed ? nil : MenuBarLayoutFailure(Self.compatibility.failureMessage)) } }
     private func expandLayout(showBoundary: Bool) {
         if Self.modern { divider.length = MenuBarFoldLayout.restingDividerWidth
@@ -132,15 +133,15 @@ private final class HaspGlassPanel: NSPanel {
         return min(ceil(host.fittingSize.height), model.settingsState.panelMaxHeight)
     }
     private func preparePanelSoon() {
-        guard !preparationQueued else { return }
+        guard panel.isVisible, !preparationQueued else { return }
         preparationQueued = true
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             preparationQueued = false
-            guard !panelOpening, !panelClosing else { return }
+            guard panel.isVisible, !panelOpening, !panelClosing else { return }
             let start = DispatchTime.now().uptimeNanoseconds
             let height = fittingPanelHeight()
-            if panel.isVisible, height > 0, height != panel.frame.height {
+            if height > 0, height != panel.frame.height {
                 var frame = panel.frame
                 frame.origin.y = frame.maxY - height
                 frame.size.height = height
@@ -177,7 +178,7 @@ private final class HaspGlassPanel: NSPanel {
         let x = max(visibleFrame.minX + 8, min(entry.frame.midX - width / 2, visibleFrame.maxX - 8 - width))
         let frame = NSRect(x: x, y: top - height, width: width, height: height)
         // --open-panel is often launched in the background; AppKit may never run the fade-in, leaving alpha at 0.
-        let animated = !CommandLine.arguments.contains("--open-panel")
+        let animated = !Self.isOpenPanelLaunch
             && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         panelOpening = animated
         panel.alphaValue = animated ? 0 : 1
@@ -186,7 +187,12 @@ private final class HaspGlassPanel: NSPanel {
         panel.invalidateShadow()
         panel.makeKey()
         // Keep --open-panel up for automation: resign/activate dismiss would close it immediately when launched in the background.
-        if !CommandLine.arguments.contains("--open-panel") { startPanelDismissMonitor() }
+        if !Self.isOpenPanelLaunch { startPanelDismissMonitor() }
+        presentationObservation?.stop()
+        presentationObservation = StateObservation(read: { [weak model] in model?.trackPanelPresentation() },
+                                                   didChange: { [weak self] in self?.preparePanelSoon() })
+        // Height changes reported before the panel was visible were ignored. The animated path rechecks on completion.
+        if !animated { preparePanelSoon() }
         if animated {
             let transition = panelTransition
             NSAnimationContext.runAnimationGroup { context in
@@ -266,6 +272,7 @@ private final class HaspGlassPanel: NSPanel {
         panelTransition += 1
         panel.orderOut(nil)
         panelDismissMonitor.stop()
+        presentationObservation?.stop(); presentationObservation = nil
         (panelOpening, panelClosing) = (false, false)
         model.panelDidClose()
     }
@@ -285,7 +292,9 @@ private final class HaspGlassPanel: NSPanel {
         func hasEntry(_ view: NSView) -> Bool {
             if let button = view as? NSStatusBarButton, button.toolTip?.hasPrefix("Hasp") == true { return true }
             return view.subviews.contains(where: hasEntry) }
-        return NSApp.windows.contains { window in window.isVisible && window.frame.contains(point) && window.contentView.map(hasEntry) == true } }
+        return NSApp.windows.contains { window in
+            window !== panel && window.level == .statusBar && window.isVisible && window.frame.contains(point)
+                && window.contentView.map(hasEntry) == true } }
 }
 
 @MainActor enum SettingsWindow {
@@ -339,9 +348,17 @@ private enum Probe {
                 try? await Task.sleep(for: .milliseconds(20)) }
             return true }
         var report: [String: Any] = ["scope": "Explicit real production fold ON/OFF pipeline, no panel or input events", "targetCount": owners.count, "displayCount": strips.count]
-        func transition(to folded: Bool, label: String, switchKey: String) async -> Bool { let start = DispatchTime.now()
+        func transition(to folded: Bool, label: String, switchKey: String) async -> Bool {
+            _ = ModernMenuBarFold.shared.takeTimings()
+            let start = DispatchTime.now()
             model.setMenuBarFolded(folded); let completed = await settle(); report["\(label)Completed"] = completed
             report["\(label)Ms"] = milliseconds(since: start); report[switchKey] = model.menuBarFolded == folded
+            let metrics = ModernMenuBarFold.shared.takeTimings()
+            if !metrics.phases.isEmpty { report["\(label)NativePhasesMs"] = metrics.phases }
+            if !folded {
+                report["restoreVisibilityReads"] = metrics.visibilityReads
+                report["restoreUnreadableSamples"] = metrics.unreadable
+            }
             if let error = model.menuBarMessage { report["\(label)Failure"] = error }
             return completed }
         let folded = await transition(to: true, label: "fold", switchKey: "foldSwitchOn")
@@ -381,6 +398,18 @@ private enum Probe {
             try? await Task.sleep(for: .milliseconds(100)) }
         report["missingAfterRestore"] = missing?.sorted() as Any? ?? "unknown"
         report["allTargetIconsVisibleAgain"] = missing?.isEmpty == true
+        // Outside restoreMs and the original visibility retry loop. Catch items
+        // that briefly returned and disappeared when Control Center refreshed.
+        let recheckStart = DispatchTime.now()
+        try? await Task.sleep(for: .milliseconds(1500))
+        let delayed = await Task.detached { MenuBarCensus.nativeRenderedOwners(strips: strips) }.value
+        report["restoreRecheckElapsedMs"] = milliseconds(since: recheckStart)
+        let delayedMissing = delayed.map { owners.subtracting($0) }
+        report["missingAfterRestoreDelay"] = delayedMissing?.sorted() as Any? ?? "unknown"
+        report["allTargetIconsStillVisible"] = delayedMissing?.isEmpty == true
+        if let missing, let delayedMissing {
+            report["disappearedAfterRestore"] = delayedMissing.subtracting(missing).sorted()
+        }
         report["panelOpened"] = NSApp.windows.contains { $0.isVisible && $0.canBecomeKey }
         report["foregroundStayedSame"] = NSWorkspace.shared.frontmostApplication?.processIdentifier == foreground; withExtendedLifetime(controller) {}
         return report }

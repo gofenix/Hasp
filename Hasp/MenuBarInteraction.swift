@@ -22,7 +22,13 @@ private final class MenuPresentationProbe: @unchecked Sendable {
         // Track the presenting windows instead of registering observers or walking that tree.
         guard windowHosts.isEmpty else { applications = [:]; return }
         let owner = NSRunningApplication(processIdentifier: target.pid).flatMap(MenuBarCensus.ownerApplicationURL)
-        let related = owner.map { url in NSWorkspace.shared.runningApplications.filter { MenuBarCensus.ownerApplicationURL($0) == url } } ?? []
+        let related: [NSRunningApplication] = owner.map { url in
+            let path = url.path, prefix = path + "/"
+            return NSWorkspace.shared.runningApplications.filter {
+                guard let candidate = $0.bundleURL?.path else { return false }
+                return candidate == path || candidate.hasPrefix(prefix)
+            }
+        } ?? []
         applications = Dictionary(uniqueKeysWithValues: Set(related.map(\.processIdentifier)).union([target.pid]).map { pid in
             let root = AXUIElementCreateApplication(pid); AXUIElementSetMessagingTimeout(root, 0.1); return (pid, root) })
     }
@@ -30,8 +36,11 @@ private final class MenuPresentationProbe: @unchecked Sendable {
         guard let list = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] else { return nil }
         // WiFiAgent may launch after the initial press.
         var pids = Set(applications.keys); pids.insert(target.pid)
-        for host in windowHosts {
-            pids.formUnion(NSRunningApplication.runningApplications(withBundleIdentifier: host).map(\.processIdentifier)) }
+        if !windowHosts.isEmpty {
+            for host in windowHosts {
+                pids.formUnion(NSRunningApplication.runningApplications(withBundleIdentifier: host).map(\.processIdentifier))
+            }
+        }
         return list.reduce(into: [:]) { result, info in
             guard let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value, pids.contains(pid),
                   let number = info[kCGWindowNumber as String] as? NSNumber, let bounds = info[kCGWindowBounds as String] as? NSDictionary,
@@ -48,13 +57,13 @@ private final class MenuPresentationProbe: @unchecked Sendable {
             case false?: break } }
         return MenuPresentationSnapshot(visibility: visibility, windows: popups, targetFrame: MenuBarCensus.axRect(target.element),
             targetTerminated: NSRunningApplication(processIdentifier: target.pid)?.isTerminated != false) }
+    private static let menuKeys = AXKeys([kAXRoleAttribute, kAXChildrenAttribute])
     private func hasMenu(_ element: AXUIElement, depth: Int, budget: inout Int) -> Bool? {
         guard depth < 3, budget > 0 else { return nil }; budget -= 1
-        guard let role = MenuBarCensus.attribute(element, kAXRoleAttribute) as? String else { return nil }
+        guard let values = Self.menuKeys.read(element), let role = values[0] as? String else { return nil }
         if role == kAXMenuBarRole { return false }; if role == kAXMenuRole { return true }
-        var raw: CFTypeRef?; let error = AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &raw)
-        if error == .attributeUnsupported { return false }
-        guard error == .success, let children = raw as? [AXUIElement] else { return nil }
+        if let error = AXKeys.error(values[1]) { return error == .attributeUnsupported ? false : nil }
+        guard let children = values[1] as? [AXUIElement] else { return nil }
         var unknown = false
         for child in children {
             guard budget > 0 else { return nil }

@@ -78,7 +78,8 @@ extension PermissionBackend { func observeChanges(_ handler: @escaping @MainActo
             : "未能打开系统设置。请手动前往「隐私与安全性」中的对应权限页面。" }
 }
 @MainActor final class NativePermissionBackend: NSObject, PermissionBackend, CBCentralManagerDelegate, CLLocationManagerDelegate {
-    private var bluetoothManager: CBCentralManager?, locationManager: CLLocationManager?, authorizationChanged: (@MainActor () -> Void)?
+    private var bluetoothManager: CBCentralManager?, authorizationChanged: (@MainActor () -> Void)?
+    private lazy var locationManager = CLLocationManager()
     func observeChanges(_ handler: @escaping @MainActor () -> Void) { authorizationChanged = handler }
     func check() async -> [HaspPermission: PermissionStatus] { var result = await Task.detached(priority: .utility) {
             [HaspPermission.accessibility: AXIsProcessTrusted() ? PermissionStatus.authorized : .denied,
@@ -88,7 +89,7 @@ extension PermissionBackend { func observeChanges(_ handler: @escaping @MainActo
         case .allowedAlways: .authorized; case .notDetermined: .notRequested
         case .restricted: .restricted; case .denied: .denied
         @unknown default: .unknown }
-        result[.location] = switch (locationManager ?? CLLocationManager()).authorizationStatus {
+        result[.location] = switch locationManager.authorizationStatus {
         case .authorized, .authorizedAlways: .authorized; case .notDetermined: .notRequested
         case .restricted: .restricted; case .denied: .denied
         @unknown default: .unknown }
@@ -115,8 +116,7 @@ extension PermissionBackend { func observeChanges(_ handler: @escaping @MainActo
             bluetoothManager = CBCentralManager(delegate: self, queue: .main, options: [CBCentralManagerOptionShowPowerAlertKey: false]); return nil
         case .location:
             guard await Task.detached(operation: { CLLocationManager.locationServicesEnabled() }).value else { return "系统定位服务已关闭，请在定位服务设置中开启。" }
-            let manager = CLLocationManager(); manager.delegate = self; locationManager = manager
-            manager.requestWhenInUseAuthorization(); return nil
+            locationManager.delegate = self; locationManager.requestWhenInUseAuthorization(); return nil
         case .menuConfiguration: return openSettings(permission) ? nil : "未能打开完整磁盘访问设置。" } }
     nonisolated static func automationRequestError(_ code: OSStatus) -> String? { switch code {
         case noErr, -1744: return nil

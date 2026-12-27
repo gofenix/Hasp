@@ -18,14 +18,21 @@ import Observation
     var inputs: [DeviceItem] = []; var bluetoothGate: BluetoothGate = .pending
 }
 @MainActor @Observable final class MenuBarState {
-    var folded = false; var icons: [MenuBarIcon] = []
+    var folded = false
+    var icons: [MenuBarIcon] = [] { didSet { projectionRevision &+= 1; searchRevision &+= 1 } }
     var revealed = false; var needsAccess = false
     var message: String?
     var messageOpensPermissions = false; var opening = false
     var refreshing = false; var layoutPending = false
-    var recoveryPending = false; var pinnedKeys: Set<String> = []
-    var pinnedLabels: [String: String] = [:]; var recentKeys: [String] = []
-    var searchActive = false; var searchQuery = ""
+    var recoveryPending = false
+    var pinnedKeys: Set<String> = [] { didSet { projectionRevision &+= 1; searchRevision &+= 1 } }
+    var pinnedLabels: [String: String] = [:] { didSet { projectionRevision &+= 1 } }
+    var recentKeys: [String] = [] { didSet { projectionRevision &+= 1; searchRevision &+= 1 } }
+    var searchActive = false
+    var searchQuery = "" { didSet { searchRevision &+= 1 } }
+    /// Cache keys for the lists that AppModel derives. Views still observe the properties above.
+    @ObservationIgnored private(set) var projectionRevision: UInt64 = 0
+    @ObservationIgnored private(set) var searchRevision: UInt64 = 0
     var searchSelection = 0; var switchOn: Bool { folded && !revealed }
     var progressDescription: String { revealed ? "正在显示原菜单…" : folded ? "正在折叠状态栏…" : "正在展开状态栏…" }
 }
@@ -89,7 +96,10 @@ final class HardwareReader: @unchecked Sendable {
     private let bluetooth: BluetoothService
     private var batteries: [String: String] = [:]
     private var authorization: (allowed: Bool, expires: ContinuousClock.Instant)?
+    private var paired: (devices: [PairedDevice], expires: ContinuousClock.Instant)?
     init(bluetooth: BluetoothService) { self.bluetooth = bluetooth }
+    /// Queued behind any read in progress, so a list read before the change cannot survive it.
+    func invalidateBluetoothCache() { deviceQueue.async { [self] in paired = nil } }
     func read(includeBattery: Bool, includeHiddenAudio: Bool = false) async -> HardwareSnapshot {
         async let audio = audioQueue.read { CoreAudioHAL.snapshot(includeHidden: includeHiddenAudio) }
         async let bt = deviceQueue.read { [self] in readDevices(includeBattery: includeBattery) }
@@ -99,14 +109,15 @@ final class HardwareReader: @unchecked Sendable {
     private func readDevices(includeBattery: Bool) -> ([PairedDevice], [String: String], Bool) { let now = ContinuousClock.now
         if authorization.map({ now >= $0.expires }) != false {
             authorization = (CBCentralManager.authorization == .allowedAlways, now + .seconds(1)) }
-        guard authorization?.allowed == true else { return ([], [:], false) }; var needsCatalog = false
-        let devices = bluetooth.pairedDevices { needsCatalog = true }.map {
-            PairedDevice(address: $0.address, name: $0.name, kind: $0.kind, connected: $0.connected) }
+        guard authorization?.allowed == true else { paired = nil; return ([], [:], false) }; var needsCatalog = false
+        // Audio-only refreshes arrive in bursts and can share a recent device list.
+        if !includeBattery, let paired, now < paired.expires { return (paired.devices, batteries, false) }
+        let (devices, levels) = bluetooth.scan(includeBattery: includeBattery) { needsCatalog = true }
+        paired = (devices, .now + .seconds(2))
         // Always re-walk IOKit when battery is requested. A 10s cache left the panel stuck on first readings.
-        if includeBattery {
-            let connected = devices.filter(\.connected).map { ($0.address, SystemBluetoothCatalog.normalize($0.address)) }
-            let levels = BatteryReader.allLevels(addresses: Set(connected.map { $0.1 })); batteries.removeAll()
-            for (address, key) in connected { batteries[address] = levels[key]?.subtitle } }
+        if includeBattery { batteries.removeAll()
+            for device in devices where device.connected {
+                batteries[device.address] = levels[SystemBluetoothCatalog.normalize(device.address)]?.subtitle } }
         return (devices, batteries, needsCatalog) } }
 struct AppearanceIntent: Equatable, Sendable { var dark: Bool, fromUser: Bool, rollback: ScheduleMode? = nil }
 struct VolumeCommand: Equatable, Sendable { let deviceUID: String; var scalar: Float? = nil, muted: Bool? = nil }
@@ -117,6 +128,8 @@ struct SwitchServices: Sendable {
     var availableOutputs: @Sendable () async -> [ListedOutput] = { [] }
     var applyVolume: @Sendable (VolumeCommand) async -> Bool = { _ in false }
     var selectInput: @Sendable (String) async -> Bool = { _ in false }
+    var readVolume: (@Sendable () async -> OutputVolumeState?)? = nil
+    var invalidateBluetoothCache: @Sendable () -> Void = {}
     var audioReadyTimeout: TimeInterval = 8, audioReadyCheckInterval: Duration = .milliseconds(15)
     static func live(bluetooth: BluetoothService) -> Self { let reader = HardwareReader(bluetooth: bluetooth)
         let volumeQueue = DispatchQueue(label: "app.hasp.output-volume", qos: .userInitiated)
@@ -124,9 +137,12 @@ struct SwitchServices: Sendable {
                 guard await AppearanceService.ensureTargetRunning() else { return false }; return await Task.detached {
                     (intent.fromUser || AppearanceService.canReadWithoutPrompt()) && AppearanceService.setDark(intent.dark)
                 }.value }, audio: { uid in await Task.detached { AudioOutputService.select(uid: uid) }.value },
-            device: { address, connected in await Task.detached {
-                connected ? bluetooth.connect(address: address) : bluetooth.disconnect(address: address)
-            }.value }, snapshot: { await reader.read(includeBattery: $0) },
+            device: { address, connected in
+                let ok = await Task.detached {
+                    connected ? bluetooth.connect(address: address) : bluetooth.disconnect(address: address) }.value
+                // The refresh after a command must not see the list from before it.
+                reader.invalidateBluetoothCache(); return ok
+            }, snapshot: { await reader.read(includeBattery: $0) },
             snapshotWithHiddenAudio: { await reader.read(includeBattery: $0, includeHiddenAudio: $1) },
             availableOutputs: { await Task.detached { AudioOutputService.outputs() }.value },
             applyVolume: { command in await volumeQueue.read {
@@ -134,6 +150,8 @@ struct SwitchServices: Sendable {
                 let muteOK = command.muted.map { AudioOutputService.setMuted($0, forUID: command.deviceUID) } ?? true
                 return volumeOK && muteOK } },
             selectInput: { uid in await Task.detached { AudioInputService.select(uid: uid) }.value },
+            readVolume: { await volumeQueue.read { AudioOutputService.volumeState() } },
+            invalidateBluetoothCache: { reader.invalidateBluetoothCache() },
             audioReadyCheckInterval: .milliseconds(100)) } }
 @MainActor final class LatestRequest<Value: Equatable & Sendable> {
     private var revision = 0, desired: (revision: Int, value: Value)?, running = false
@@ -177,14 +195,23 @@ enum SwitchTrace {
     static func duration(_ kind: String, since start: UInt64) {
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
         signposter.emitEvent("SwitchDuration", "kind=\(kind, privacy: .public) ms=\(ms, privacy: .public)")
-        guard let index = CommandLine.arguments.firstIndex(of: "--latency-log"),
-              CommandLine.arguments.indices.contains(index + 1) else { return }
-        let path = CommandLine.arguments[index + 1]; latencyQueue.async {
-            guard let data = try? JSONSerialization.data(withJSONObject: ["kind": kind, "ms": ms, "at": Date().timeIntervalSince1970]),
-                  let handle = FileHandle(forWritingAtPath: path) else { return }
-            defer { try? handle.close() }; guard (try? handle.seekToEnd()) != nil else { return }
-            try? handle.write(contentsOf: data + Data([10])) } }
+        guard let path = latencyLogPath else { return }; let at = Date().timeIntervalSince1970
+        latencyQueue.async {
+            guard let data = try? JSONSerialization.data(withJSONObject: ["kind": kind, "ms": ms, "at": at]) else { return }
+            latencyLog.append(data + Data([10]), path: path) } }
+    private static let latencyLogPath: String? = {
+        let arguments = CommandLine.arguments
+        guard let index = arguments.firstIndex(of: "--latency-log"), arguments.indices.contains(index + 1) else { return nil }
+        return arguments[index + 1] }()
     private static let latencyQueue = DispatchQueue(label: "app.hasp.latency-log", qos: .utility)
+    private static let latencyLog = LatencyLog()
+    /// Only latencyQueue touches the handle. A failed open or write is retried with the next entry.
+    private final class LatencyLog: @unchecked Sendable {
+        private var handle: FileHandle?
+        func append(_ line: Data, path: String) {
+            if handle == nil { handle = FileHandle(forWritingAtPath: path) }
+            guard let handle else { return }
+            do { try handle.seekToEnd(); try handle.write(contentsOf: line) } catch { try? handle.close(); self.handle = nil } } }
 }
 enum DiagnosticJSON {
     static func encode(_ build: () -> [String: Any]) -> Data {
