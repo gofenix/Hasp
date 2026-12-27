@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 
 const repository = "https://github.com/gofenix/Hasp";
-const version = "0.2.0-preview.1";
+const version = "0.2.0";
 const release = `${repository}/releases/tag/v${version}`;
 const download = `${repository}/releases/download/v${version}/Hasp-${version}-universal.zip`;
 const asset = (name) => `/assets/${name}`;
@@ -12,7 +12,7 @@ const demos = [
   { id: "fold", label: "菜单栏折叠", title: "常用的留下，其余收起。", description: "收起不常用的菜单栏图标，需要时再打开原生菜单。", alt: "Hasp 折叠面板，列出 Wi-Fi、声音和电池状态项" },
 ];
 function DownloadLink({ className = "button primary" }) {
-  return <a className={className} href={download}>下载 Mac 预览版</a>;
+  return <a className={className} href={download}>下载 Mac 版</a>;
 }
 export function App() {
   const [active, setActive] = useState(0);
@@ -69,10 +69,10 @@ export function App() {
         <div className="section-intro"><p className="eyebrow">从这里开始</p><h2 id="start-title">从菜单栏，开始使用。</h2><p>安装 Hasp，打开应用，再按需要开启权限。</p></div>
         <ol className="steps">
           <li><span className="step-number">1</span><h3>下载并安装</h3><p>下载并解压 ZIP 安装包，将 Hasp.app 拖入“应用程序”文件夹。</p><a href={release}>查看版本说明</a></li>
-          <li><span className="step-number">2</span><h3>首次打开</h3><p>从“应用程序”打开 Hasp。若被 macOS 阻止，请先核对下载来源，再按下方说明处理。</p><a href="https://support.apple.com/zh-cn/102445">查看首次打开说明</a></li>
+          <li><span className="step-number">2</span><h3>首次打开</h3><p>从“应用程序”打开 Hasp。</p><a href="https://support.apple.com/zh-cn/102445">查看首次打开说明</a></li>
           <li><span className="step-number">3</span><h3>按需开启权限</h3><p>点击菜单栏的 Hasp 图标，进入设置中的权限页。根据要用的功能，选择开启相应权限。</p><a href="#questions">了解权限用途</a></li>
         </ol>
-        <p className="preview-notice">安装包已使用 Developer ID 签名，尚未完成 Apple 公证。若首次打开被阻止，在确认来源可信且文件未被篡改后，可前往“系统设置”的“隐私与安全性”，选择“仍要打开”。具体操作见 <a href="https://support.apple.com/zh-cn/102445">Apple 首次打开说明</a>。</p>
+        <p className="preview-notice">Hasp 已使用 Developer ID 签名并通过 Apple 公证。<a href={`${repository}/releases/download/v${version}/SHA256SUMS.txt`}>查看 SHA-256</a></p>
       </section>
       <section className="questions section" id="questions" aria-labelledby="questions-title">
         <div className="section-intro"><p className="eyebrow">常见问题</p><h2 id="questions-title">你可能想知道。</h2></div>

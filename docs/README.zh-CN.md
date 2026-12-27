@@ -2,14 +2,13 @@
 <h1 align="center">Hasp</h1>
 <p align="center">原生 Mac 菜单栏工具，在一个面板里整理图标、切换声音输出、管理蓝牙设备和深浅外观。</p>
 <p align="center">
-  <strong><a href="https://github.com/gofenix/Hasp/releases/download/v0.2.0-preview.1/Hasp-0.2.0-preview.1-universal.zip">下载 v0.2.0-preview.1 通用版 ZIP</a></strong> ·
-  <a href="https://github.com/gofenix/Hasp/releases/tag/v0.2.0-preview.1">版本说明</a> ·
+  <strong><a href="https://github.com/gofenix/Hasp/releases/download/v0.2.0/Hasp-0.2.0-universal.zip">下载 v0.2.0 通用版 ZIP</a></strong> ·
+  <a href="https://github.com/gofenix/Hasp/releases/tag/v0.2.0">版本说明</a> ·
   <a href="../README.md">English</a>
 </p>
 <p align="center">macOS 26 及以上 · 支持 Apple 芯片和 Intel Mac · 中文界面</p>
 
-> [!IMPORTANT]
-> 预览版已使用 Developer ID 签名，**尚未完成 Apple 公证**。macOS 可能阻止首次打开。请先校验下载文件并阅读 [Apple 的说明](https://support.apple.com/zh-cn/102445)。
+Hasp 0.2.0 已使用 Developer ID 签名并通过 Apple 公证。
 
 <p align="center">
   <img src="images/hasp-light.png" width="42%" alt="Hasp 浅色模式菜单栏面板">
@@ -24,9 +23,9 @@
 - **自动切换深浅外观。** 手动切换、设定每天的切换时间，或跟随当地日出日落。
 - **临时防休眠。** 可选 30 分钟、1 小时、2 小时，或一直保持唤醒直到手动关闭。
 
-## 安装预览版
+## 安装 Hasp
 
-1. 下载上方 ZIP，在终端运行 `shasum -a 256 ~/Downloads/Hasp-0.2.0-preview.1-universal.zip`，与 [SHA256SUMS.txt](https://github.com/gofenix/Hasp/releases/download/v0.2.0-preview.1/SHA256SUMS.txt) 中的校验值核对。
+1. 下载上方 ZIP，在终端运行 `shasum -a 256 ~/Downloads/Hasp-0.2.0-universal.zip`，与 [SHA256SUMS.txt](https://github.com/gofenix/Hasp/releases/download/v0.2.0/SHA256SUMS.txt) 中的校验值核对。
 2. 解压后将完整的 `Hasp.app` 拖入「应用程序」，从那里打开。
 3. 点击菜单栏中的 Hasp，进入「设置 → 权限」，按需开启相应权限。
 
