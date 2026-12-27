@@ -2,13 +2,13 @@
 <h1 align="center">Hasp</h1>
 <p align="center">A native Mac menu bar app for managing icons, audio, Bluetooth devices and Dark Mode.</p>
 <p align="center">
-  <strong><a href="https://github.com/gofenix/Hasp/releases/download/v0.2.0/Hasp-0.2.0-universal.zip">Download v0.2.0 (Universal ZIP)</a></strong> ·
-  <a href="https://github.com/gofenix/Hasp/releases/tag/v0.2.0">Release notes</a> ·
+  <strong><a href="https://github.com/gofenix/Hasp/releases/download/v0.2.1/Hasp-0.2.1-universal.zip">Download v0.2.1 (Universal ZIP)</a></strong> ·
+  <a href="https://github.com/gofenix/Hasp/releases/tag/v0.2.1">Release notes</a> ·
   <a href="docs/README.zh-CN.md">简体中文</a>
 </p>
 <p align="center">macOS 26 or later · Apple silicon and Intel · Chinese interface</p>
 
-Hasp 0.2.0 is signed with Developer ID and notarized by Apple.
+Hasp 0.2.1 is signed with Developer ID and notarized by Apple.
 
 <p align="center">
   <img src="docs/images/hasp-light.png" width="42%" alt="Hasp menu bar panel in light mode">
@@ -25,7 +25,7 @@ Hasp 0.2.0 is signed with Developer ID and notarized by Apple.
 
 ## Install Hasp
 
-1. Download the ZIP above. Run `shasum -a 256 ~/Downloads/Hasp-0.2.0-universal.zip` and compare the result with [SHA256SUMS.txt](https://github.com/gofenix/Hasp/releases/download/v0.2.0/SHA256SUMS.txt).
+1. Download the ZIP above. Run `shasum -a 256 ~/Downloads/Hasp-0.2.1-universal.zip` and compare the result with [SHA256SUMS.txt](https://github.com/gofenix/Hasp/releases/download/v0.2.1/SHA256SUMS.txt).
 2. Unzip it, move the entire `Hasp.app` to Applications and launch it from there.
 3. Click Hasp in the menu bar. Open **设置 → 权限** (Settings → Permissions) to enable the features you want.
 

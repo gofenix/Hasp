@@ -16,7 +16,7 @@ The Vite build emits a standalone static site in `dist/client` plus the
 preserved optional Sites worker wrapper. No analytics, API keys, accounts or
 backend are required. The website is not automatically deployed by a push.
 
-Download links are pinned to GitHub release `v0.2.0`. Update
+Download links are pinned to GitHub release `v0.2.1`. Update
 the version in `src/App.jsx` and match the uploaded asset filename for the next release.
 Do not advertise signing, notarization or system verification that the actual
 release package has not passed.
